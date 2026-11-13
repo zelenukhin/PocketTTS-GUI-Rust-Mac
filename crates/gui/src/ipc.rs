@@ -889,7 +889,7 @@ mod imp {
                     write_lock: Mutex::new(()),
                     state: AtomicU8::new(ST_OPEN),
                     write_timeout_ms: AtomicU64::new(0),
-                    is_server: false,
+                    server_sock_path: None,
                 });
             }
             let e = last_err();
@@ -912,57 +912,518 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{connect, PipeEnd, PipeServer, WRITE_WAIT_TIMEOUT};
 
+/// Unix (macOS/Linux): тот же протокол поверх доменного сокета AF_UNIX.
+/// Кадрирование и семантика EOF/таймаутов — как у Windows-имплементации:
+/// кадр = u32 LE длина + полезная нагрузка; `Ok(None)` из `recv` — EOF на
+/// границе кадра; неполный кадр — ошибка протокола. Запись ограничена
+/// `write_timeout` через `SO_SNDTIMEO`; `cancel_io`/`disconnect` — shutdown
+/// сокета (противоположная сторона видит EOF/EPIPE). `peer_pid` —
+/// `LOCAL_PEERCRED` (macOS) / `SO_PEERCRED` (Linux).
 #[cfg(not(windows))]
 mod imp {
     use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Instant;
 
-    pub struct PipeEnd;
-    pub struct PipeServer;
+    pub const WRITE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    const ST_OPEN: u8 = 0;
+    const ST_CLOSING: u8 = 1;
+    const ST_DISCONNECTED: u8 = 2;
+
+    pub struct PipeEnd {
+        stream: sock_stream::SockStream,
+        /// PID клиента, снятый ядром СРАЗУ после accept() — пока соединение
+        /// гарантированно активно. После закрытия сокета клиентом
+        /// LOCAL_PEERPID возвращает ENOTCONN, поэтому pid нельзя запрашивать
+        /// лениво: гонка accept→close клиента сделала бы проверку
+        /// недетерминированной. None — клиентское соединение (pid свяжется
+        /// с серверной стороной при первом обращении) либо прерванное.
+        peer_pid_cache: Mutex<Option<io::Result<u32>>>,
+        /// Доменный сокет дуплексный: чтение и запись идут на один fd
+        /// БЕЗ общей блокировки (иначе блокирующий read читателя намертво
+        /// стопорит writer'а — дедлок G6.2.2-класса). Каждый мьютекс
+        /// сериализует своё направление.
+        read_lock: Mutex<()>,
+        write_lock: Mutex<()>,
+        state: AtomicU8,
+        /// Таймаут одной записи в миллисекундах (0 — WRITE_WAIT_TIMEOUT).
+        write_timeout_ms: std::sync::atomic::AtomicU64,
+        /// Путь к сокет-файлу серверного конца: удаляется при разрыве.
+        server_sock_path: Option<String>,
+    }
+
+    unsafe impl Send for PipeEnd {}
+    unsafe impl Sync for PipeEnd {}
+
+    /// Обёртки над сокетом: чтение и запись под одним мьютексом — доменный
+    /// сокет дуплексный, но PartialRead/PartialWrite через один fd из разных
+    /// потоков смешают кадры; сериализация — как write_lock на Windows.
+    mod sock_stream {
+        use std::io;
+        use std::os::unix::net::UnixStream;
+
+        pub struct SockStream {
+            pub fd: i32,
+            _keep: Option<UnixStream>,
+        }
+
+        impl SockStream {
+            pub fn from_stream(s: UnixStream) -> io::Result<Self> {
+                use std::os::fd::AsRawFd;
+                let fd = s.as_raw_fd();
+                Ok(Self { fd, _keep: Some(s) })
+            }
+
+            pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                loop {
+                    let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n >= 0 {
+                        return Ok(n as usize);
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+
+            pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
+                loop {
+                    let n = unsafe { libc::write(self.fd, buf.as_ptr().cast(), buf.len()) };
+                    if n >= 0 {
+                        return Ok(n as usize);
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+
+            pub fn shutdown(&self) {
+                unsafe {
+                    libc::shutdown(self.fd, libc::SHUT_RDWR);
+                }
+            }
+
+            pub fn set_send_buffer(&self, bytes: u32) -> io::Result<()> {
+                let v = bytes as libc::c_int;
+                let r = unsafe {
+                    libc::setsockopt(
+                        self.fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        &v as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                if r != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            }
+
+            pub fn set_send_timeout_ms(&self, ms: u64) -> io::Result<()> {
+                let tv = libc::timeval {
+                    tv_sec: (ms / 1000) as _,
+                    tv_usec: ((ms % 1000) * 1000) as _,
+                };
+                let r = unsafe {
+                    libc::setsockopt(
+                        self.fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDTIMEO,
+                        &tv as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                    )
+                };
+                if r != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            }
+
+            #[cfg(target_os = "macos")]
+            pub fn peer_pid(&self) -> io::Result<u32> {
+                // LOCAL_PEERPID (getsockopt, серверный конец): ядро отдаёт
+                // pid подключившегося клиента; поддерживается с macOS 10.8.
+                let mut pid: libc::pid_t = 0;
+                let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        self.fd,
+                        libc::SOL_LOCAL,
+                        libc::LOCAL_PEERPID,
+                        &mut pid as *mut _ as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if len as usize != std::mem::size_of::<libc::pid_t>() || pid <= 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "недопустимый pid клиента канала",
+                    ));
+                }
+                Ok(pid as u32)
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            pub fn peer_pid(&self) -> io::Result<u32> {
+                let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+                let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                let r = unsafe {
+                    libc::getsockopt(
+                        self.fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        &mut cred as *mut _ as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                if r != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(cred.pid as u32)
+            }
+        }
+    }
+    use sock_stream::SockStream;
+
+    impl Drop for PipeEnd {
+        fn drop(&mut self) {
+            self.stream.shutdown();
+            if let Some(path) = &self.server_sock_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 
     impl PipeEnd {
+        pub fn set_write_timeout(&self, t: Duration) {
+            let ms = t.as_millis() as u64;
+            self.write_timeout_ms.store(ms, Ordering::SeqCst);
+            if let Ok(_g) = self.write_lock.lock() {
+                let _ = self.stream.set_send_timeout_ms(ms);
+            }
+        }
+
+        fn write_timeout(&self) -> Duration {
+            let ms = self.write_timeout_ms.load(Ordering::SeqCst);
+            if ms == 0 {
+                WRITE_WAIT_TIMEOUT
+            } else {
+                Duration::from_millis(ms)
+            }
+        }
+
+        /// Отправить кадр: u32 LE длина + полезная нагрузка. Ошибка посреди
+        /// кадра отравляет конец канала (частичный кадр невосстановим).
+        pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
+            let len = u32::try_from(bytes.len())
+                .map_err(|_| io::Error::other("сообщение протокола слишком велико"))?;
+            let mut frame = Vec::with_capacity(4 + bytes.len());
+            frame.extend_from_slice(&len.to_le_bytes());
+            frame.extend_from_slice(bytes);
+            self.send_frame(frame)
+        }
+
+        fn send_frame(&self, frame: Vec<u8>) -> io::Result<()> {
+            let _guard = self
+                .write_lock
+                .lock()
+                .map_err(|_| io::Error::other("мьютекс записи канала отравлен"))?;
+            if self.state.load(Ordering::SeqCst) != ST_OPEN {
+                return Err(io::Error::other("канал закрывается — отправка отклонена"));
+            }
+            self.stream.set_send_timeout_ms(self.write_timeout().as_millis() as u64)?;
+            let mut done = 0usize;
+            while done < frame.len() {
+                if self.state.load(Ordering::SeqCst) != ST_OPEN {
+                    return Err(io::Error::other("канал закрывается — запись прервана"));
+                }
+                let written = self.stream.write(&frame[done..]);
+                let n = match written {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.poison();
+                        if e.raw_os_error() == Some(libc::EAGAIN)
+                            || e.raw_os_error() == Some(libc::EWOULDBLOCK)
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!(
+                                    "запись не завершилась за {:?} — кадр отправлен частично",
+                                    self.write_timeout()
+                                ),
+                            ));
+                        }
+                        return Err(e);
+                    }
+                };
+                if n == 0 {
+                    self.poison();
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "канал закрыт на запись",
+                    ));
+                }
+                done += n;
+            }
+            Ok(())
+        }
+
+        fn poison(&self) {
+            let _ = self.state.compare_exchange(
+                ST_OPEN,
+                ST_CLOSING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+
+        /// Блокирующее чтение одного кадра. `Ok(None)` — EOF на границе кадра.
+        pub fn recv(&self) -> io::Result<Option<Vec<u8>>> {
+            let mut len_buf = [0u8; 4];
+            if !self.read_exact_or_eof(&mut len_buf)? {
+                return Ok(None);
+            }
+            let len = u32::from_le_bytes(len_buf);
+            if len > MAX_FRAME_BYTES {
+                return Err(io::Error::other(format!(
+                    "размер кадра протокола {len} байт превышает лимит"
+                )));
+            }
+            let mut buf = vec![0u8; len as usize];
+            if len > 0 {
+                self.read_full(&mut buf)?;
+            }
+            Ok(Some(buf))
+        }
+
+        /// PID противоположной стороны (проверка идентичности клиента).
+        pub fn peer_pid(&self) -> io::Result<u32> {
+            // серверный конец: pid уже снят ядром в accept()
+            if let Some(cached) = self
+                .peer_pid_cache
+                .lock()
+                .map_err(|_| io::Error::other("мьютекс pid канала отравлен"))?
+                .take()
+            {
+                return cached;
+            }
+            self.stream.peer_pid()
+        }
+
+        /// Снять ожидающие операции сокета — shutdown обоих направлений.
+        /// Заблокированные read/write возвращаются с EOF/EPIPE.
         pub fn cancel_io(&self) -> io::Result<()> {
-            Err(io::Error::other(
-                "гибридный режим поддерживается только на Windows",
-            ))
+            self.stream.shutdown();
+            Ok(())
         }
+
+        /// Принудительно разорвать соединение. Идемпотентно.
         pub fn disconnect(&self) -> io::Result<()> {
-            Err(io::Error::other(
-                "гибридный режим поддерживается только на Windows",
-            ))
+            if self
+                .state
+                .compare_exchange(ST_OPEN, ST_CLOSING, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Ok(());
+            }
+            self.cancel_io()?;
+            self.state.store(ST_DISCONNECTED, Ordering::SeqCst);
+            Ok(())
         }
-        pub fn set_write_timeout(&self, _t: Duration) {}
+
+        /// true — прочитаны все байты; false — EOF до первого байта.
+        fn read_exact_or_eof(&self, buf: &mut [u8]) -> io::Result<bool> {
+            let _guard = self
+                .read_lock
+                .lock()
+                .map_err(|_| io::Error::other("мьютекс чтения канала отравлен"))?;
+            let mut done = 0usize;
+            while done < buf.len() {
+                let n = self.stream.read(&mut buf[done..])?;
+                if n == 0 {
+                    if done == 0 {
+                        return Ok(false); // чистый EOF на границе кадра
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "канал закрыт посреди кадра",
+                    ));
+                }
+                done += n;
+            }
+            Ok(true)
+        }
+
+        fn read_full(&self, buf: &mut [u8]) -> io::Result<()> {
+            if !self.read_exact_or_eof(buf)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "канал закрыт посреди кадра",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    pub struct PipeServer {
+        listener: UnixListener,
+        name: String,
+        /// Малый буфер отправки (SO_SNDBUF) для тестов зависшей записи.
+        sndbuf: Option<u32>,
+    }
+
+    impl Drop for PipeServer {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.name);
+        }
     }
 
     impl PipeServer {
-        pub fn create_unique(_tag: &str) -> io::Result<Self> {
-            Err(io::Error::other(
-                "гибридный режим поддерживается только на Windows",
-            ))
+        pub fn create_unique(tag: &str) -> io::Result<Self> {
+            Self::create_unique_sized(tag, 0)
         }
-        pub fn create_unique_sized(_tag: &str, _buffer_bytes: u32) -> io::Result<Self> {
-            Err(io::Error::other(
-                "гибридный режим поддерживается только на Windows",
-            ))
+
+        /// Размер буфера — параметр Windows-пип; для доменного сокета
+        /// буфер ядра управляется ОС, аргумент игнорируется.
+        pub fn create_unique_sized(tag: &str, buffer_bytes: u32) -> io::Result<Self> {
+            let dir = std::env::temp_dir();
+            for attempt in 0..100 {
+                let name = format!(
+                    "{}/pockettts-{}-{}-{}.sock",
+                    dir.display(),
+                    tag,
+                    std::process::id(),
+                    attempt
+                );
+                match UnixListener::bind(&name) {
+                    Ok(listener) => {
+                        return Ok(Self {
+                            listener,
+                            name,
+                            sndbuf: (buffer_bytes > 0).then_some(buffer_bytes),
+                        });
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::EADDRINUSE) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::Error::other("не удалось подобрать имя доменного сокета"))
         }
+
         pub fn name(&self) -> &str {
-            ""
+            &self.name
         }
-        pub fn accept(self, _timeout: Duration) -> io::Result<PipeEnd> {
-            Err(io::Error::other(
-                "гибридный режим поддерживается только на Windows",
-            ))
+
+        /// Дождаться клиента с таймаутом и вернуть его конец канала.
+        pub fn accept(self, timeout: Duration) -> io::Result<PipeEnd> {
+            use std::os::fd::AsRawFd;
+            let fd = self.listener.as_raw_fd();
+            let deadline = Instant::now() + timeout;
+            // POLLIN без HUP: клиент, подключившийся и умерший, — это валидный
+            // accept, за которым сразу EOF (как на Windows).
+            loop {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let remain = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or_default();
+                let r = unsafe { libc::poll(&mut pfd, 1, (remain.as_millis() as i32).max(1)) };
+                if r < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                if r == 0 {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "таймаут подключения к доменному сокету",
+                        ));
+                    }
+                    continue;
+                }
+                break;
+            }
+            let (stream, _) = self.listener.accept()?;
+            let stream = SockStream::from_stream(stream)?;
+            if let Some(bytes) = self.sndbuf {
+                let _ = stream.set_send_buffer(bytes);
+            }
+            // PID снимается НЕМЕДЛЕННО после accept: клиент мог закрыть
+            // сокет сразу после connect — тогда LOCAL_PEERPID даёт ENOTCONN
+            // и соединение считается прерванным (fail-closed), а не
+            // «посторонним процессом».
+            let pid = match stream.peer_pid() {
+                Ok(p) => Some(Ok(p)),
+                Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "клиент закрыл соединение до принятия (ENOTCONN)",
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            let end = PipeEnd {
+                stream,
+                peer_pid_cache: Mutex::new(pid),
+                read_lock: Mutex::new(()),
+                write_lock: Mutex::new(()),
+                state: AtomicU8::new(ST_OPEN),
+                write_timeout_ms: std::sync::atomic::AtomicU64::new(0),
+                server_sock_path: Some(self.name.clone()),
+            };
+            std::mem::forget(self); // владение сокет-файлом перешло к PipeEnd
+            Ok(end)
         }
     }
 
-    pub fn connect(_name: &str, _timeout: Duration) -> io::Result<PipeEnd> {
-        Err(io::Error::other(
-            "гибридный режим поддерживается только на Windows",
-        ))
+    pub fn connect(name: &str, timeout: Duration) -> io::Result<PipeEnd> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match std::os::unix::net::UnixStream::connect(name) {
+                Ok(stream) => {
+                    return Ok(PipeEnd {
+                        stream: SockStream::from_stream(stream)?,
+                        peer_pid_cache: Mutex::new(None),
+                        read_lock: Mutex::new(()),
+                        write_lock: Mutex::new(()),
+                        state: AtomicU8::new(ST_OPEN),
+                        write_timeout_ms: std::sync::atomic::AtomicU64::new(0),
+                        server_sock_path: None,
+                    });
+                }
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("канал {name} не доступен за отведённое время: {e}"),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
     }
 }
 
 #[cfg(not(windows))]
-pub use imp::{connect, PipeEnd, PipeServer};
+pub use imp::{connect, PipeEnd, PipeServer, WRITE_WAIT_TIMEOUT};
 
 /// Надстроенный JSON-транспорт: кадр = u32 LE длина + JSON.
 pub mod wire {
@@ -982,6 +1443,50 @@ pub mod wire {
                 .map(Some)
                 .map_err(io::Error::other),
         }
+    }
+}
+
+/// Регрессия дедлока Unix-IPC (G6.2.2-класс): блокирующее чтение в одном
+/// потоке НЕ должно мешать отправке из другого — чтение и запись дуплексного
+/// доменного сокета идут под РАЗНЫМИ мьютексами. До фикса read держал общий
+/// мьютекс сокета, и send_cmd(Cmd::Init) намертво зависал.
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn concurrent_blocking_read_does_not_block_send() {
+        let srv = PipeServer::create_unique("dlreg").unwrap();
+        let name = srv.name().to_string();
+        let client = std::thread::spawn(move || {
+            let c = connect(&name, Duration::from_secs(5)).unwrap();
+            // читатель сервера заблокирован в recv — клиент просто ждёт
+            c.recv().unwrap().expect("эхо-ответ получен");
+        });
+        let end = srv.accept(Duration::from_secs(5)).unwrap();
+
+        // поток-читатель: держит read_lock в блокирующем read (данных нет)
+        let reader_end = Arc::new(end);
+        let w = Arc::clone(&reader_end);
+        let reader = std::thread::spawn(move || {
+            // EOF придёт после разрыва — читатель завершится
+            match w.recv() {
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+
+        // отправка из другого потока обязана пройти, пока идёт блокирующее
+        // чтение (раньше здесь был дедлок на общем мьютексе сокета)
+        let payload = vec![0xABu8; 4096];
+        reader_end.send(&payload).expect("send при активном read");
+
+        // кадр читает клиент; серверный читатель закрывается разрывом
+        reader_end.disconnect().unwrap();
+        client.join().unwrap();
+        assert!(reader.join().is_ok());
     }
 }
 

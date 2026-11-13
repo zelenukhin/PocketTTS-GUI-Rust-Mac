@@ -156,6 +156,25 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// Кандидаты ORT для одного корня: (dll, каталоги для prepended PATH).
 /// CPU и CUDA разрешаются независимо — разные каталоги и наборы DLL.
 fn ort_candidates(root: &Path, cuda: bool) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    // macOS/Unix: имя файла — libonnxruntime.dylib/.so, dev-раскладка —
+    // deps/onnxruntime/lib (архив onnxruntime-osx-arm64-*.tgz).
+    #[cfg(not(windows))]
+    if !cuda {
+        return vec![
+            (
+                root.join("onnxruntime")
+                    .join("cpu")
+                    .join("libonnxruntime.dylib"),
+                vec![],
+            ),
+            (root.join("onnxruntime").join("libonnxruntime.dylib"), vec![]),
+            (
+                root.join("deps").join("onnxruntime").join("lib").join("libonnxruntime.dylib"),
+                vec![],
+            ),
+            (root.join("deps").join("onnxruntime").join("libonnxruntime.dylib"), vec![]),
+        ];
+    }
     if cuda {
         let dirs = [
             root.join("onnxruntime").join("cuda"),
@@ -343,20 +362,31 @@ mod tests {
         let root = tmpdir("portable_ort");
         let cpu_dir = root.join("onnxruntime").join("cpu");
         let cuda_dir = root.join("onnxruntime").join("cuda");
-        touch(&cpu_dir.join("onnxruntime.dll"));
-        touch(&cuda_dir.join("onnxruntime.dll"));
-        touch(&cuda_dir.join("onnxruntime_providers_cuda.dll"));
+        if cfg!(windows) {
+            touch(&cpu_dir.join("onnxruntime.dll"));
+            touch(&cuda_dir.join("onnxruntime.dll"));
+            touch(&cuda_dir.join("onnxruntime_providers_cuda.dll"));
+        } else {
+            touch(&cpu_dir.join("libonnxruntime.dylib"));
+            // CUDA-раздел на macOS отсутствует: вместо него проверяем что
+            // CPU-автопоиск находит dylib
+            touch(&root.join("onnxruntime").join("libonnxruntime.dylib"));
+        }
         let mut s = GuiSettings {
             device: DeviceChoice::Cpu,
             ..Default::default()
         };
         let (dll, prepend) = resolve_ort_dylib_in(&root, &s).unwrap();
-        assert_eq!(dll, cpu_dir.join("onnxruntime.dll"));
         assert!(prepend.is_empty(), "CPU не требует PATH");
-        s.device = DeviceChoice::Cuda;
-        let (dll, prepend) = resolve_ort_dylib_in(&root, &s).unwrap();
-        assert_eq!(dll, cuda_dir.join("onnxruntime.dll"));
-        assert_eq!(prepend, vec![cuda_dir], "providers рядом с CUDA DLL");
+        if cfg!(windows) {
+            assert_eq!(dll, cpu_dir.join("onnxruntime.dll"));
+            s.device = DeviceChoice::Cuda;
+            let (dll, prepend) = resolve_ort_dylib_in(&root, &s).unwrap();
+            assert_eq!(dll, cuda_dir.join("onnxruntime.dll"));
+            assert_eq!(prepend, vec![cuda_dir], "providers рядом с CUDA DLL");
+        } else {
+            assert_eq!(dll, cpu_dir.join("libonnxruntime.dylib"));
+        }
     }
 
     #[test]

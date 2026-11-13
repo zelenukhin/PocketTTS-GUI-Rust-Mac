@@ -62,6 +62,13 @@ fn protected_paths() -> Vec<(&'static str, PathBuf)> {
     if let Some(home) = std::env::var_os("USERPROFILE") {
         v.push(("домашний каталог", soft_canon(Path::new(&home))));
     }
+    // macOS/Linux: домашний каталог — HOME
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(&home);
+        if !v.iter().any(|(_, pp)| *pp == soft_canon(&p)) {
+            v.push(("домашний каталог", soft_canon(&p)));
+        }
+    }
     if let Some(ws) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2) {
         v.push(("корень проекта", soft_canon(ws)));
     }
@@ -155,8 +162,15 @@ mod tests {
             assert!(is_protected(&canon), "verbatim-форма корня проекта");
         }
         assert!(is_protected(&std::env::current_dir().unwrap()));
-        assert!(is_protected(Path::new("C:\\")));
+        if cfg!(windows) {
+            assert!(is_protected(Path::new("C:\\")));
+        } else {
+            assert!(is_protected(Path::new("/"))); // корень файловой системы
+        }
         if let Some(home) = std::env::var_os("USERPROFILE") {
+            assert!(is_protected(Path::new(&home)));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
             assert!(is_protected(Path::new(&home)));
         }
     }

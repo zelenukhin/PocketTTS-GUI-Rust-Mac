@@ -2661,7 +2661,7 @@ mod tests {
     #[test]
     fn pipeline_options_carries_all_settings() {
         let s = GuiSettings {
-            voice_wav: r"C:\v\voice.wav".into(),
+            voice_wav: "/v/voice.wav".into(),
             device: DeviceChoice::Cuda,
             device_id: 1,
             threads: 3,
@@ -2679,11 +2679,11 @@ mod tests {
             anti_repeat: false,
             ..Default::default()
         };
-        let dir = PathBuf::from(r"C:\m");
+        let dir = PathBuf::from("/m");
         let rules = CharRules::default();
         let o = pipeline_options(&s, dir.clone(), Some(rules.clone()));
         assert_eq!(o.model_dir, dir);
-        assert_eq!(o.voice, PathBuf::from(r"C:\v\voice.wav"));
+        assert_eq!(o.voice, PathBuf::from("/v/voice.wav"));
         assert!(o.device.is_cuda());
         assert_eq!(o.threads, 3);
         assert_eq!(o.seed, Some(123456));
@@ -2714,7 +2714,7 @@ mod tests {
     #[test]
     fn eos_defaults_flow_gui_to_pipeline() {
         let s = GuiSettings::default();
-        let o = pipeline_options(&s, PathBuf::from(r"C:\m"), None);
+        let o = pipeline_options(&s, PathBuf::from("/m"), None);
         assert_eq!(
             o.eos_threshold, -4.0,
             "«Авто» == −4.0 (встроенное значение)"
@@ -2850,7 +2850,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                pipeline_options(&s, PathBuf::from(r"C:\m"), None).precision,
+                pipeline_options(&s, PathBuf::from("/m"), None).precision,
                 precision,
                 "{choice:?}"
             );
@@ -2860,12 +2860,15 @@ mod tests {
     #[test]
     fn out_path_uses_text_stem_and_format_ext() {
         let s = GuiSettings {
-            text_file: r"C:\books\Глава 12.md".into(),
-            out_dir: r"C:\out".into(),
+            text_file: "/books/Глава 12.md".into(),
+            out_dir: "/out".into(),
             format: OutputFormatChoice::Opus,
             ..Default::default()
         };
-        assert_eq!(derive_out_path(&s), PathBuf::from(r"C:\out\Глава 12.opus"));
+        assert_eq!(
+            derive_out_path(&s),
+            PathBuf::from(format!("/out/Глава 12.opus"))
+        );
     }
 
     /// Явный DLL из настроек приоритетен (и ошибки понятные); авто-поиск CPU
@@ -2900,14 +2903,21 @@ mod tests {
             ..Default::default()
         };
         assert!(resolve_ort_dylib_in(Path::new("C:/no-such-root"), &s).is_err());
-        // авто CPU: структура deps/ort-cpu в корне
+        // авто CPU: структура deps/ort-cpu (Windows) или deps/onnxruntime/lib
+        // (macOS) в корне
         let root = tmpdir("root");
-        let cpu_auto = root
-            .join("deps")
-            .join("ort-cpu")
-            .join("onnxruntime-win-x64-1.23.2")
-            .join("lib")
-            .join("onnxruntime.dll");
+        let cpu_auto = if cfg!(windows) {
+            root.join("deps")
+                .join("ort-cpu")
+                .join("onnxruntime-win-x64-1.23.2")
+                .join("lib")
+                .join("onnxruntime.dll")
+        } else {
+            root.join("deps")
+                .join("onnxruntime")
+                .join("lib")
+                .join("libonnxruntime.dylib")
+        };
         std::fs::create_dir_all(cpu_auto.parent().unwrap()).unwrap();
         std::fs::write(&cpu_auto, b"dll").unwrap();
         std::fs::write(root.join("Cargo.toml"), b"").unwrap();
@@ -2964,9 +2974,13 @@ mod tests {
             "повторное задание на том же runtime — без переинициализации"
         );
         // регистр и хвостовые разделители не создают ложную «смену runtime»
-        assert!(
-            !ort_init_needed(Path::new(r"c:\DEPS\portable\onnxruntime.dll"), Some(dll)).unwrap()
-        );
+        // (регистр — только Windows: на macOS/Linux пути чувствительны к регистру)
+        if cfg!(windows) {
+            assert!(
+                !ort_init_needed(Path::new(r"c:\DEPS\portable\onnxruntime.dll"), Some(dll))
+                    .unwrap()
+            );
+        }
         let other = Path::new(r"C:\deps\ort-cpu\onnxruntime.dll");
         let err = ort_init_needed(other, Some(dll)).unwrap_err();
         assert!(format!("{err:#}").contains("перезапустите"), "{err:#}");

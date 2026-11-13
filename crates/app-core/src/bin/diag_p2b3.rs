@@ -793,9 +793,10 @@ mod tests {
 
     #[test]
     fn out_names_are_unique_per_tag_and_file() {
-        let a = out_name("h22_p0", Path::new("out\\part_01.txt"));
-        let b = out_name("h22_p1", Path::new("out\\part_01.txt"));
-        let c = out_name("h22_p0", Path::new("out\\part_02.txt"));
+        let sep = std::path::MAIN_SEPARATOR;
+        let a = out_name("h22_p0", &PathBuf::from(format!("out{sep}part_01.txt")));
+        let b = out_name("h22_p1", &PathBuf::from(format!("out{sep}part_01.txt")));
+        let c = out_name("h22_p0", &PathBuf::from(format!("out{sep}part_02.txt")));
         assert_eq!(a, "h22_p0_part_01.wav");
         assert_ne!(a, b, "разные процессы — разные имена на один файл");
         assert_ne!(a, c, "разные файлы — разные имена");

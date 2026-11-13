@@ -5,7 +5,6 @@ pub mod app;
 pub mod batch;
 pub mod chunkpipe;
 pub mod cli;
-#[cfg(windows)]
 pub mod hybrid;
 pub mod ipc;
 pub mod job;

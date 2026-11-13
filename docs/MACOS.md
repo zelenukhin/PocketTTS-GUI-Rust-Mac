@@ -1,0 +1,73 @@
+# Сборка и запуск на macOS (Apple Silicon, M1)
+
+Проект адаптирован для macOS arm64 поверх исходной Windows-версии.
+Windows-сборка не затронута (все изменения за `#[cfg(not(windows))]` /
+`#[cfg(target_os = "macos")]`).
+
+## Требования
+
+- Rust 1.85+, Xcode Command Line Tools
+- onnxruntime **macOS arm64 ≥ 1.23** (ORT_API_VERSION = 23):
+
+```bash
+mkdir -p deps
+curl -sL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-arm64-1.23.2.tgz -o deps/ort.tgz
+tar -xzf deps/ort.tgz -C deps
+mv deps/onnxruntime-osx-arm64-1.23.2 deps/onnxruntime
+```
+
+Автопоиск dylib (без ручных настроек) проверяет `deps/onnxruntime/lib/libonnxruntime.dylib`
+от корня проекта; иначе переменная `ORT_DYLIB_PATH` или путь в настройках GUI.
+
+- Модели: `models/ru-v2-fast`, `models/ru-v2-slow` от корня проекта
+  (симлинк на внешний диск допустим — см. ниже про симлинки).
+
+## Сборка и тесты
+
+```bash
+cargo build --release -p pockettts-gui-rust   # GUI: target/release/PocketTTS-GUI-Rust
+cargo test --workspace                        # 268 тестов, все зелёные
+```
+
+## Ускорение на M1
+
+Замеры MacBook Air M1 (модель ru-v2-fast, короткий чанк):
+
+| Конфигурация | RTF |
+|---|---|
+| CPU EP (NEON-сборка onnxruntime), по умолчанию | **0.47–0.49** |
+| CoreML: text_conditioner | 0.54 |
+| CoreML: flow_lm_flow | 0.71 |
+| CoreML: все графы | падает («Error computing NN outputs») |
+
+Stateful-графы (`flow_lm_main`, `mimi_decoder`, `mimi_encoder`) на CoreML
+не работают. Поэтому **по умолчанию используется CPU EP** — он и есть
+эффективное ускорение M1. CoreML остаётся опционально:
+
+```bash
+SHTORM_MAC_COREML=1                  # все графы (для экспериментов)
+SHTORM_MAC_COREML=text_conditioner   # выборочные графы
+SHTORM_MAC_COREML=flow_lm_flow,flow_lm_main
+```
+
+## Отличия от Windows-реализации
+
+- **IPC** (`crates/gui/src/ipc.rs`): Named Pipes → доменные сокеты AF_UNIX.
+  Протокол и кадрирование (u32 LE + JSON/PCM) не изменились.
+- **Проверка PID клиента**: `LOCAL_PEERPID` (getsockopt сразу после `accept()`,
+  pid кэшируется — после закрытия сокета клиентом ядро отдаёт ENOTCONN);
+  Linux — `SO_PEERCRED`. Подмена pid клиентом невозможна.
+- **Job Object** (KILL_ON_JOB_CLOSE) на Unix отсутствует; защиту даёт сам
+  протокол: гибель GUI рвёт сокет, воркер завершается по EOF + watchdog.
+- **Малый буфер канала** (тесты зависшей записи E2E-M1): Windows-ёмкость пипа →
+  `SO_SNDBUF` принятого сокета.
+- **Защита путей**: симлинки системных каталогов macOS (`/var`, `/tmp` →
+  `/private/...`) разрешаются канонизацией префикса; симлинки внутри
+  пользовательского дерева по-прежнему дают отказ.
+- **Автопоиск ORT**: `libonnxruntime.dylib` вместо `onnxruntime.dll`.
+- **CUDA** остаётся только в Windows-сборке (`cfg(windows)` в Cargo.toml).
+
+## Известные ограничения
+
+- `--device cuda` на macOS недоступен (нет CUDA EP в macOS-сборке ort).
+- mp3/opus требуют `ffmpeg` в PATH.

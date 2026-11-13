@@ -608,6 +608,7 @@ pub(crate) fn session_builder(
     level: ort::session::builder::GraphOptimizationLevel,
     device: &Device,
     threads: usize,
+    stem: &str,
 ) -> Result<ort::session::builder::SessionBuilder> {
     use ort::ep::{CPU, CUDA};
     let mut builder = Session::builder()?
@@ -617,7 +618,58 @@ pub(crate) fn session_builder(
         .with_config_entry("session.inter_op.allow_spinning", "0")?
         .with_intra_threads(threads.max(1))?;
     builder = match device {
-        Device::Cpu => builder.with_execution_providers([CPU::default().build()])?,
+        // macOS/Apple Silicon: CoreML EP первым (ANE/GPU), CPU — поузловый
+        // фолбэк (несовместимые узлы, включая stateful-графы, остаются на
+        // CPU). Отключение — SHTORM_MAC_COREML=0. На других ОС ветка
+        // компилируется в чистый CPU.
+        Device::Cpu => {
+            #[cfg(target_os = "macos")]
+            {
+                // SHTORM_MAC_COREML — включение CoreML EP ПО СПИСККУ графов:
+                //   0|off|false / не задано — выключено (по умолчанию);
+                //   1|on|true|all           — все графы;
+                //   список стемов через запятую (mimi_encoder,
+                //   text_conditioner, flow_lm_main, flow_lm_flow,
+                //   mimi_decoder) — только они.
+                // По умолчанию ВЫКЛЮЧЕНО: замеры на MacBook Air M1 показали,
+                // что совместимые графы (text_conditioner, flow_lm_flow) на
+                // CoreML МЕДЛЕННЕЕ CPU EP (NEON-сборка onnxruntime), а
+                // stateful-графы (flow_lm_main, mimi_decoder, mimi_encoder)
+                // падают «Error computing NN outputs». Ускорение на M1
+                // даёт штатный CPU EP.
+                let enabled = match std::env::var("SHTORM_MAC_COREML") {
+                    Ok(v) => match v.as_str() {
+                        "0" | "off" | "false" | "" => None,
+                        "1" | "on" | "true" | "all" => Some(true),
+                        other => Some(
+                            other
+                                .split(',')
+                                .map(str::trim)
+                                .any(|g| g == stem),
+                        ),
+                    },
+                    Err(_) => None,
+                };
+                let coreml_enabled = enabled.unwrap_or(false);
+                if coreml_enabled {
+                    use ort::ep::CoreML;
+                    log::info!("CoreML EP включён (Apple Silicon): CoreML -> CPU fallback");
+                    builder.with_execution_providers([
+                        CoreML::default().build(),
+                        CPU::default().build(),
+                    ])?
+                } else {
+                    log::info!(
+                        "CoreML EP отключён для графа {stem} (SHTORM_MAC_COREML)"
+                    );
+                    builder.with_execution_providers([CPU::default().build()])?
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                builder.with_execution_providers([CPU::default().build()])?
+            }
+        }
         Device::Cuda {
             device_id,
             allow_tf32,
@@ -730,6 +782,7 @@ impl Pocket {
                 ort::session::builder::GraphOptimizationLevel::Level3,
                 &opts.device,
                 opts.threads,
+                stem,
             )?;
             if let Some(pdir) = &opts.profile_dir {
                 std::fs::create_dir_all(pdir).ok();

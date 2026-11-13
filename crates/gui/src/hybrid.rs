@@ -1239,7 +1239,7 @@ impl ChildJobGuard {
 
 impl Drop for ChildJobGuard {
     fn drop(&mut self) {
-        if let Some(h) = self.handle.lock().ok().and_then(|mut g| g.take()) {
+        if let Some(_h) = self.handle.lock().ok().and_then(|mut g| g.take()) {
             #[cfg(windows)]
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(h as _);
@@ -1303,14 +1303,18 @@ fn assign_to_job(job: isize, pid: u32) -> Result<()> {
     Ok(())
 }
 
+// macOS/Unix: Job Object нет. Гарантия «нет осиротевших воркеров» даётся
+// самим IPC-протоколом: гибель GUI-процесса рвёт доменный сокет, воркер
+// видит EOF в цикле команд и завершается; плюс watchdog диспетчера.
+// Слот — фиктивный (0), Drop для него ничего не закрывает.
 #[cfg(not(windows))]
 fn create_job_object() -> Result<isize> {
-    bail!("Windows Job Object поддерживается только на Windows")
+    Ok(0)
 }
 
 #[cfg(not(windows))]
 fn assign_to_job(_job: isize, _pid: u32) -> Result<()> {
-    bail!("Windows Job Object поддерживается только на Windows")
+    Ok(())
 }
 
 // ============================ спавн процессов ============================
@@ -1359,7 +1363,9 @@ pub fn connect_child(server: PipeServer, child: std::process::Child) -> Result<S
                 return;
             }
         };
-        // проверяемая идентичность: клиент канала == запущенный процесс
+        // проверяемая идентичность: клиент канала == запущенный процесс.
+        // macOS: pid отдаёт ядро (LOCAL_PEERPID, см. ipc::PipeEnd::peer_pid);
+        // Linux — SO_PEERCRED. Подмена pid клиентом невозможна.
         match end.peer_pid() {
             Ok(p) if p == pid => {}
             other => {
@@ -1369,6 +1375,7 @@ pub fn connect_child(server: PipeServer, child: std::process::Child) -> Result<S
                 return;
             }
         }
+        let end = Arc::new(end);
         let end = Arc::new(end);
         if ready_tx.send(Ok(Arc::clone(&end))).is_err() {
             return; // диспетчер уже ушёл
@@ -3242,6 +3249,21 @@ mod tests {
         E2E_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Тестовое завершение СВОЕГО дочернего PID: taskkill на Windows,
+    /// SIGKILL на macOS/Linux.
+    fn kill_test_pid(pid: u32) {
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        #[cfg(not(windows))]
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+
     /// E2E: полный гибридный прогон 2×2 в fake-режиме на настоящих дочерних
     /// процессах и настоящем Named Pipe IPC — без GPU/моделей. Проверяет:
     /// готовность 4 воркеров, динамическую очередь, публикацию файлов,
@@ -3445,11 +3467,7 @@ mod tests {
             if matches!(ev, Ev::FileStarted { .. }) && !kill_c.swap(true, Ordering::SeqCst) {
                 let guard = pids_k.lock().unwrap();
                 if let Some(&victim) = guard.get(1) {
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/PID", &victim.to_string(), "/F"])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                    let _ = kill_test_pid(victim);
                 }
             }
         };
@@ -3537,11 +3555,7 @@ mod tests {
             if !done.load(Ordering::SeqCst) {
                 flag.store(true, Ordering::SeqCst);
                 for pid in pids.lock().unwrap().iter() {
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/F"])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                    let _ = kill_test_pid(*pid);
                 }
             }
         });
@@ -3755,11 +3769,7 @@ mod tests {
         let event = move |ev: &Ev| {
             if matches!(ev, Ev::Started { .. }) && !kill_c.swap(true, Ordering::SeqCst) {
                 if let Some(&victim) = pids_k.lock().unwrap().first() {
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/PID", &victim.to_string(), "/F"])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                    let _ = kill_test_pid(victim);
                 }
             }
         };
@@ -4104,11 +4114,7 @@ mod tests {
         }
         assert_eq!(pids.len(), 2, "диспетчер сообщил PID двух детей");
         // аварийно завершаем ТОЛЬКО собственный тестовый диспетчер
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &dispatcher.id().to_string(), "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let _ = kill_test_pid(dispatcher.id());
         let _ = dispatcher.wait();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut alive: Vec<u32> = Vec::new();
@@ -4126,11 +4132,7 @@ mod tests {
         if !alive.is_empty() {
             // страховка теста: свои процессы, не чужие
             for pid in &alive {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/F"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                let _ = kill_test_pid(*pid);
             }
         }
         assert!(
@@ -4184,7 +4186,10 @@ mod tests {
             Ok(e) => e,
             Err(_) => std::process::exit(1),
         };
-        drop(end); // НЕ читаем: команды диспетчера не потребляются
+        // НЕ читаем команды диспетчера; сокет ДЕРЖИМ открытым (как реальный
+        // зависший воркер) — drop на Unix разорвал бы канал (ENOTCONN у
+        // LOCAL_PEERPID) и дал бы другой класс ошибки, не «зависшую запись»
+        std::mem::forget(end);
         std::thread::sleep(Duration::from_secs(90));
         std::process::exit(0);
     }

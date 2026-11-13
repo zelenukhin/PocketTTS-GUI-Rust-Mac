@@ -18,7 +18,24 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = [
     "load-dynamic",
     "ndarray",
     "half",
+] }
+
+[target.'cfg(windows)'.dependencies]
+# CUDA EP — только Windows-сборка (GPU NVIDIA).
+ort = { version = "=2.0.0-rc.11", default-features = false, features = [
+    "load-dynamic",
+    "ndarray",
+    "half",
     "cuda",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# CoreML EP — ускорение ANE/GPU на Apple Silicon (M1).
+ort = { version = "=2.0.0-rc.11", default-features = false, features = [
+    "load-dynamic",
+    "ndarray",
+    "half",
+    "coreml",
 ] }
 ndarray.workspace = true
 rand.workspace = true

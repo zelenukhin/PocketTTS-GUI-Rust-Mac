@@ -380,6 +380,37 @@ fn is_reparse_point(path: &Path) -> bool {
 /// Отказ, если любой существующий компонент пути — ссылка/точка
 /// перенаправления. Проверяются все предки (включая сам путь, если существует).
 pub fn ensure_no_reparse_components(path: &Path) -> Result<()> {
+    // macOS/Linux: системные каталоги вроде /var и /tmp — сами симлинки
+    // (/var -> /private/var); их отказ ломает temp-песочницы. Существующий
+    // префикс канонизируется (симлинки разрешаются), и проверка идёт по
+    // физическому пути; симлинки ВНУТРИ уже разрешённого префикса (в
+    // пользовательской части дерева) по-прежнему дают отказ.
+    #[cfg(not(windows))]
+    let abs = {
+        let lexical = absolute_lexical(path);
+        let mut prefix = lexical.clone();
+        loop {
+            match prefix.canonicalize() {
+                Ok(canon) => {
+                    // push("") добавил бы хвостовой разделитель — обходим
+                    let rel = lexical.strip_prefix(&prefix).unwrap_or(Path::new(""));
+                    break if rel.as_os_str().is_empty() {
+                        canon
+                    } else {
+                        canon.join(rel)
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match prefix.parent() {
+                        Some(p) => prefix = p.to_path_buf(),
+                        None => break lexical,
+                    }
+                }
+                Err(_) => break lexical,
+            }
+        }
+    };
+    #[cfg(windows)]
     let abs = absolute_lexical(path);
     let mut chain: Vec<&Path> = abs.ancestors().collect();
     chain.reverse();
@@ -1477,6 +1508,7 @@ mod tests {
             .contains("конфликт выходных имён")));
     }
 
+    #[cfg(windows)] // безрегистровая файловая система — только Windows
     #[test]
     fn conflict_is_case_insensitive_on_windows() {
         let d = tmpdir("conflict_case");

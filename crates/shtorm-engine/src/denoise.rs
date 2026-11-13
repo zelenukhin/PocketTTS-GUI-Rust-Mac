@@ -94,6 +94,7 @@ impl Denoiser {
             ort::session::builder::GraphOptimizationLevel::Level3,
             &crate::pocket::Device::Cpu,
             threads,
+            "denoise",
         )?
         .commit_from_file(path)
         .with_context(|| format!("load {}", path.display()))?;

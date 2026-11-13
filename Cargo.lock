@@ -2737,6 +2737,7 @@ dependencies = [
  "eframe",
  "egui",
  "env_logger",
+ "libc",
  "log",
  "ort",
  "raw-window-handle",
