@@ -33,21 +33,29 @@ cargo test --workspace                        # 268 тестов, все зел�
 
 Замеры MacBook Air M1 (модель ru-v2-fast, короткий чанк):
 
-| Конфигурация | RTF |
-|---|---|
-| CPU EP (NEON-сборка onnxruntime), по умолчанию | **0.47–0.49** |
-| CoreML: text_conditioner | 0.54 |
-| CoreML: flow_lm_flow | 0.71 |
-| CoreML: все графы | падает («Error computing NN outputs») |
+| Конфигурация | NeuralNetwork (дефолт CoreML) | MLProgram |
+|---|---|---|
+| CPU EP (NEON-сборка onnxruntime), по умолчанию | **0.47–0.49** | — |
+| CoreML: mimi_encoder | падает | 1.95 |
+| CoreML: text_conditioner | 0.54 | 0.49 |
+| CoreML: flow_lm_flow | 0.71 | 0.83 |
+| CoreML: flow_lm_main / mimi_decoder | падает | **крах процесса** (SIGABRT) |
 
-Stateful-графы (`flow_lm_main`, `mimi_decoder`, `mimi_encoder`) на CoreML
-не работают. Поэтому **по умолчанию используется CPU EP** — он и есть
-эффективное ускорение M1. CoreML остаётся опционально:
+Проверены оба формата компиляции CoreML: `SHTORM_MAC_COREML_FORMAT=
+mlprogram|neuralnetwork` (по умолчанию neuralnetwork). MLProgram снимает
+часть падений («Error computing NN outputs» у mimi_encoder), но на
+stateful-графах `flow_lm_main`/`mimi_decoder` процесс АВАРИЙНО завершается
+внутри Metal-компилятора Apple (MPSGraph `MLIR pass manager failed` на
+`mps.matmul` с динамическим шейпом 1×1×1 — баг macOS 13, не перехватывается
+Rust). Ни в одной конфигурации CoreML НЕ БЫСТРЕЕ CPU EP. Поэтому **по
+умолчанию используется CPU EP** — он и есть эффективное ускорение M1.
+CoreML остаётся опционально:
 
 ```bash
 SHTORM_MAC_COREML=1                  # все графы (для экспериментов)
 SHTORM_MAC_COREML=text_conditioner   # выборочные графы
-SHTORM_MAC_COREML=flow_lm_flow,flow_lm_main
+SHTORM_MAC_COREML=flow_lm_flow
+SHTORM_MAC_COREML_FORMAT=mlprogram   # формат компиляции (эксперименты)
 ```
 
 ## Отличия от Windows-реализации

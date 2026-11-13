@@ -3,3 +3,4 @@ deps/
 out/*.wav
 out/ep_traces/
 models
+.DS_Store

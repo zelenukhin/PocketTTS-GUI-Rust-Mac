@@ -653,9 +653,24 @@ pub(crate) fn session_builder(
                 let coreml_enabled = enabled.unwrap_or(false);
                 if coreml_enabled {
                     use ort::ep::CoreML;
-                    log::info!("CoreML EP включён (Apple Silicon): CoreML -> CPU fallback");
+                    use ort::ep::coreml::ModelFormat;
+                    // SHTORM_MAC_COREML_FORMAT=mlprogram|neuralnetwork (по
+                    // умолчанию neuralnetwork). MLProgram поддерживает больше
+                    // операторов (Core ML 5+), NeuralNetwork совместим со
+                    // старыми macOS.
+                    let fmt = match std::env::var("SHTORM_MAC_COREML_FORMAT")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "mlprogram" | "ml" => ModelFormat::MLProgram,
+                        _ => ModelFormat::NeuralNetwork,
+                    };
+                    log::info!(
+                        "CoreML EP включён (Apple Silicon, формат {fmt:?}): CoreML -> CPU fallback"
+                    );
                     builder.with_execution_providers([
-                        CoreML::default().build(),
+                        CoreML::default().with_model_format(fmt).build(),
                         CPU::default().build(),
                     ])?
                 } else {
