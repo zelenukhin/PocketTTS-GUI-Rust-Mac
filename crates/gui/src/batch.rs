@@ -400,12 +400,10 @@ pub fn ensure_no_reparse_components(path: &Path) -> Result<()> {
                         canon.join(rel)
                     };
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    match prefix.parent() {
-                        Some(p) => prefix = p.to_path_buf(),
-                        None => break lexical,
-                    }
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match prefix.parent() {
+                    Some(p) => prefix = p.to_path_buf(),
+                    None => break lexical,
+                },
                 Err(_) => break lexical,
             }
         }

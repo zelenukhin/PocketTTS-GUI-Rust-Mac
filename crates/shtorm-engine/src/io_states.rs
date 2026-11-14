@@ -540,7 +540,8 @@ mod tests {
 
     fn make_session(path: &Path, cuda: bool) -> Result<Session> {
         let device = if cuda { Device::cuda(0) } else { Device::Cpu };
-        let builder = session_builder(GraphOptimizationLevel::Level3, &device, 2)?;
+        let builder =
+            session_builder(GraphOptimizationLevel::Level3, &device, 2, "io_states_test")?;
         Ok(builder.commit_from_file(path)?)
     }
 

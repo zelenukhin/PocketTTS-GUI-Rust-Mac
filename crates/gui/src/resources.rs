@@ -167,12 +167,23 @@ fn ort_candidates(root: &Path, cuda: bool) -> Vec<(PathBuf, Vec<PathBuf>)> {
                     .join("libonnxruntime.dylib"),
                 vec![],
             ),
-            (root.join("onnxruntime").join("libonnxruntime.dylib"), vec![]),
             (
-                root.join("deps").join("onnxruntime").join("lib").join("libonnxruntime.dylib"),
+                root.join("onnxruntime").join("libonnxruntime.dylib"),
                 vec![],
             ),
-            (root.join("deps").join("onnxruntime").join("libonnxruntime.dylib"), vec![]),
+            (
+                root.join("deps")
+                    .join("onnxruntime")
+                    .join("lib")
+                    .join("libonnxruntime.dylib"),
+                vec![],
+            ),
+            (
+                root.join("deps")
+                    .join("onnxruntime")
+                    .join("libonnxruntime.dylib"),
+                vec![],
+            ),
         ];
     }
     if cuda {

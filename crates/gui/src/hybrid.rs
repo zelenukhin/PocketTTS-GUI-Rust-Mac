@@ -3469,7 +3469,7 @@ mod tests {
             if matches!(ev, Ev::FileStarted { .. }) && !kill_c.swap(true, Ordering::SeqCst) {
                 let guard = pids_k.lock().unwrap();
                 if let Some(&victim) = guard.get(1) {
-                    let _ = kill_test_pid(victim);
+                    kill_test_pid(victim);
                 }
             }
         };
@@ -3557,7 +3557,7 @@ mod tests {
             if !done.load(Ordering::SeqCst) {
                 flag.store(true, Ordering::SeqCst);
                 for pid in pids.lock().unwrap().iter() {
-                    let _ = kill_test_pid(*pid);
+                    kill_test_pid(*pid);
                 }
             }
         });
@@ -3771,7 +3771,7 @@ mod tests {
         let event = move |ev: &Ev| {
             if matches!(ev, Ev::Started { .. }) && !kill_c.swap(true, Ordering::SeqCst) {
                 if let Some(&victim) = pids_k.lock().unwrap().first() {
-                    let _ = kill_test_pid(victim);
+                    kill_test_pid(victim);
                 }
             }
         };
@@ -4116,7 +4116,7 @@ mod tests {
         }
         assert_eq!(pids.len(), 2, "диспетчер сообщил PID двух детей");
         // аварийно завершаем ТОЛЬКО собственный тестовый диспетчер
-        let _ = kill_test_pid(dispatcher.id());
+        kill_test_pid(dispatcher.id());
         let _ = dispatcher.wait();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut alive: Vec<u32> = Vec::new();
@@ -4134,7 +4134,7 @@ mod tests {
         if !alive.is_empty() {
             // страховка теста: свои процессы, не чужие
             for pid in &alive {
-                let _ = kill_test_pid(*pid);
+                kill_test_pid(*pid);
             }
         }
         assert!(

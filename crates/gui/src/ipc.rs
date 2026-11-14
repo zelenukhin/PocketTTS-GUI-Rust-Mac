@@ -1142,7 +1142,8 @@ mod imp {
             if self.state.load(Ordering::SeqCst) != ST_OPEN {
                 return Err(io::Error::other("канал закрывается — отправка отклонена"));
             }
-            self.stream.set_send_timeout_ms(self.write_timeout().as_millis() as u64)?;
+            self.stream
+                .set_send_timeout_ms(self.write_timeout().as_millis() as u64)?;
             let mut done = 0usize;
             while done < frame.len() {
                 if self.state.load(Ordering::SeqCst) != ST_OPEN {
@@ -1318,7 +1319,9 @@ mod imp {
                     Err(e) => return Err(e),
                 }
             }
-            Err(io::Error::other("не удалось подобрать имя доменного сокета"))
+            Err(io::Error::other(
+                "не удалось подобрать имя доменного сокета",
+            ))
         }
 
         pub fn name(&self) -> &str {
@@ -1471,10 +1474,7 @@ mod tests {
         let w = Arc::clone(&reader_end);
         let reader = std::thread::spawn(move || {
             // EOF придёт после разрыва — читатель завершится
-            match w.recv() {
-                Ok(_) => {}
-                Err(_) => {}
-            }
+            let _ = w.recv();
         });
         std::thread::sleep(Duration::from_millis(100));
 

@@ -2872,10 +2872,7 @@ mod tests {
             format: OutputFormatChoice::Opus,
             ..Default::default()
         };
-        assert_eq!(
-            derive_out_path(&s),
-            PathBuf::from(format!("/out/Глава 12.opus"))
-        );
+        assert_eq!(derive_out_path(&s), PathBuf::from("/out/Глава 12.opus"));
     }
 
     /// Явный DLL из настроек приоритетен (и ошибки понятные); авто-поиск CPU

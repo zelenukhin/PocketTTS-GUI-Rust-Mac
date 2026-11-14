@@ -1923,6 +1923,35 @@ fn two_columns(
 
 impl eframe::App for ShtormApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
+    }
+
+    /// G6.2.3: страховка на случай выхода МИМО штатного потока закрытия
+    /// (close_flow остался Idle) — лучшая попытка автосохранения. Показать
+    /// ошибку пользователю уже некому: политика/снимок соблюдаются те же,
+    /// отказ фиксируется в stderr (при перенаправленных потоках — в журнале
+    /// скрипта). Основной путь — handle_close_flow, на Drop не полагаемся.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.close_flow != CloseFlow::Idle {
+            return; // штатный поток закрытия уже сохранил/осознанно пропустил
+        }
+        if self.settings_load == SettingsLoadState::Unreadable {
+            return;
+        }
+        self.settings.clamped();
+        let current = serde_json::to_string_pretty(&self.settings).unwrap_or_default();
+        if current != self.settings_snapshot {
+            if let Err(e) = save_settings(&self.settings, &self.conf_path) {
+                eprintln!("автосохранение при выходе не выполнено: {e:#}");
+            }
+        }
+    }
+}
+
+impl ShtormApp {
+    /// Тело кадра (тот же UI-путь, что в живом окне; headless-тесты зовут
+    /// его напрямую — как G6.8-раскладка Windows-сборки).
+    pub(crate) fn update_ui(&mut self, ctx: &egui::Context) {
         // G5: тема применяется только при изменении настройки, не каждый кадр.
         if self.theme_applied != self.settings.theme_dark {
             ctx.set_visuals(if self.settings.theme_dark {
@@ -2312,27 +2341,6 @@ impl eframe::App for ShtormApp {
 
         // G6.2.3: диалог ошибки автосохранения — поверх панелей
         self.show_autosave_dialog(ctx);
-    }
-
-    /// G6.2.3: страховка на случай выхода МИМО штатного потока закрытия
-    /// (close_flow остался Idle) — лучшая попытка автосохранения. Показать
-    /// ошибку пользователю уже некому: политика/снимок соблюдаются те же,
-    /// отказ фиксируется в stderr (при перенаправленных потоках — в журнале
-    /// скрипта). Основной путь — handle_close_flow, на Drop не полагаемся.
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.close_flow != CloseFlow::Idle {
-            return; // штатный поток закрытия уже сохранил/осознанно пропустил
-        }
-        if self.settings_load == SettingsLoadState::Unreadable {
-            return;
-        }
-        self.settings.clamped();
-        let current = serde_json::to_string_pretty(&self.settings).unwrap_or_default();
-        if current != self.settings_snapshot {
-            if let Err(e) = save_settings(&self.settings, &self.conf_path) {
-                eprintln!("автосохранение при выходе не выполнено: {e:#}");
-            }
-        }
     }
 }
 

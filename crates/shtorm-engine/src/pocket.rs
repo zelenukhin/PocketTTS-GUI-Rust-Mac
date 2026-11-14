@@ -641,19 +641,14 @@ pub(crate) fn session_builder(
                     Ok(v) => match v.as_str() {
                         "0" | "off" | "false" | "" => None,
                         "1" | "on" | "true" | "all" => Some(true),
-                        other => Some(
-                            other
-                                .split(',')
-                                .map(str::trim)
-                                .any(|g| g == stem),
-                        ),
+                        other => Some(other.split(',').map(str::trim).any(|g| g == stem)),
                     },
                     Err(_) => None,
                 };
                 let coreml_enabled = enabled.unwrap_or(false);
                 if coreml_enabled {
-                    use ort::ep::CoreML;
                     use ort::ep::coreml::ModelFormat;
+                    use ort::ep::CoreML;
                     // SHTORM_MAC_COREML_FORMAT=mlprogram|neuralnetwork (по
                     // умолчанию neuralnetwork). MLProgram поддерживает больше
                     // операторов (Core ML 5+), NeuralNetwork совместим со
@@ -674,9 +669,7 @@ pub(crate) fn session_builder(
                         CPU::default().build(),
                     ])?
                 } else {
-                    log::info!(
-                        "CoreML EP отключён для графа {stem} (SHTORM_MAC_COREML)"
-                    );
+                    log::info!("CoreML EP отключён для графа {stem} (SHTORM_MAC_COREML)");
                     builder.with_execution_providers([CPU::default().build()])?
                 }
             }
