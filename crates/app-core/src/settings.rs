@@ -21,7 +21,7 @@ pub struct SynthSettings {
     pub brightness_db: f32,
     /// «Очистка звука (нейросеть)» DPDFNet.
     pub denoise: bool,
-    /// «Защита от повторов teratts-android» (двухпопытная схема движка).
+    /// «Защита от повторов teratts-android» (схема движка с двумя попытками).
     pub anti_repeat: bool,
     /// Масштаб пауз (GUI: 0–2).
     pub pause_scale: f32,

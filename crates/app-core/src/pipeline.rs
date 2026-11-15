@@ -55,7 +55,7 @@ pub struct PipelineOptions {
     pub max_chunk_chars: u32,
     /// char_rules из runtime.json модели (если заданы).
     pub char_rules: Option<CharRules>,
-    /// Защита от повторов (двухпопытная схема Pocket). GUI-переключатель
+    /// Защита от повторов (схема движка Pocket с двумя попытками). GUI-переключатель
     /// передаётся в движок реально (G1).
     pub anti_repeat: bool,
 }
