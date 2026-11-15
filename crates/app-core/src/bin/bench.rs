@@ -1,15 +1,15 @@
-//! bench — измерение скорости и памяти движка Shtorm (CPU/CUDA, FP32).
+//! bench — измерение скорости и памяти движка Shtorm (CPU, FP32).
 //!
 //! Два режима:
 //!  • обычный (--text): одна фраза N раз; строка для BENCHMARKS.md.
 //!  • стресс (--text-file): корпус фраз из файла (по предложению в строке,
 //!    длинные дополнительно режутся по ", "); фразы циклически; память
-//!    (WS/Private/GPU-total) сэмплируется каждые --sample-every чанков в CSV;
+//!    (WS/Private) сэмплируется каждые --sample-every чанков в CSV;
 //!    после прогона движок дропается и память меряется снова (проверка
 //!    освобождения). Готовое аудио НЕ накапливается.
 //!
 //!   set ORT_DYLIB_PATH=... && bench --model-dir ... --voice ... --chunks 100 --tag cpu-fp32-slow
-//!   bench ... --text-file book.txt --chunks 1000 --csv out/stress_cuda_slow.csv --sample-every 10
+//!   bench ... --text-file book.txt --chunks 1000 --csv out/stress_slow.csv --sample-every 10
 
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -19,7 +19,7 @@ use std::time::Instant;
 use shtorm_engine::{Device, LoadOptions, ModelPrecision, Pocket, POCKET_RATE};
 
 #[derive(Parser, Debug)]
-#[command(about = "Shtorm engine benchmark/stress: RTF + memory + VRAM")]
+#[command(about = "Shtorm engine benchmark/stress: RTF + memory")]
 struct Args {
     #[arg(long)]
     model_dir: PathBuf,
@@ -36,8 +36,6 @@ struct Args {
     text_file: Option<PathBuf>,
     #[arg(long, default_value = "cpu")]
     device: String,
-    #[arg(long, default_value_t = 0)]
-    device_id: i32,
     #[arg(long, default_value_t = 4)]
     threads: usize,
     #[arg(long, default_value_t = 0.3)]
@@ -96,14 +94,12 @@ fn slope(pts: &[(f64, f64)]) -> f64 {
 struct Mem {
     ws: f64,
     priv_mb: f64,
-    gpu: f64,
 }
 fn sample_mem() -> Mem {
     let m = app_core::diagnostics::process_memory().ok();
     Mem {
         ws: m.as_ref().map(|x| x.working_set_mb).unwrap_or(0.0),
         priv_mb: m.as_ref().map(|x| x.private_mb).unwrap_or(0.0),
-        gpu: app_core::diagnostics::gpu_total_used_mb().unwrap_or(0.0),
     }
 }
 
@@ -192,8 +188,7 @@ fn main() -> Result<()> {
     }
     let device = match args.device.as_str() {
         "cpu" => Device::Cpu,
-        "cuda" => Device::cuda(args.device_id),
-        other => bail!("--device cpu|cuda, got {other}"),
+        other => bail!("--device cpu, got {other}"),
     };
     let precision = match args.precision.trim().to_ascii_lowercase().as_str() {
         "fp32" => ModelPrecision::Fp32,
@@ -257,17 +252,9 @@ fn main() -> Result<()> {
                 .create_new(true)
                 .open(p)?;
             use std::io::Write;
-            writeln!(w, "phase,chunk,ws_mb,private_mb,gpu_total_mb")?;
-            writeln!(
-                w,
-                "start,0,{:.1},{:.1},{:.1}",
-                mem0.ws, mem0.priv_mb, mem0.gpu
-            )?;
-            writeln!(
-                w,
-                "after_load,0,{:.1},{:.1},{:.1}",
-                mem_load.ws, mem_load.priv_mb, mem_load.gpu
-            )?;
+            writeln!(w, "phase,chunk,ws_mb,private_mb")?;
+            writeln!(w, "start,0,{:.1},{:.1}", mem0.ws, mem0.priv_mb)?;
+            writeln!(w, "after_load,0,{:.1},{:.1}", mem_load.ws, mem_load.priv_mb)?;
             Some(w)
         }
         _ => None,
@@ -278,7 +265,6 @@ fn main() -> Result<()> {
     let mut audio_secs = 0.0f32;
     let mut steady_pts_ws: Vec<(f64, f64)> = Vec::new();
     let mut steady_pts_priv: Vec<(f64, f64)> = Vec::new();
-    let mut steady_pts_gpu: Vec<(f64, f64)> = Vec::new();
     let t_all = Instant::now();
     for i in 0..args.chunks {
         let phrase = &corpus[(i as usize) % corpus.len()];
@@ -292,25 +278,16 @@ fn main() -> Result<()> {
             let x = (i + 1) as f64;
             steady_pts_ws.push((x, m.ws));
             steady_pts_priv.push((x, m.priv_mb));
-            steady_pts_gpu.push((x, m.gpu));
             if let Some(w) = csv.as_mut() {
                 use std::io::Write;
-                writeln!(
-                    w,
-                    "steady,{},{:.1},{:.1},{:.1}",
-                    i + 1,
-                    m.ws,
-                    m.priv_mb,
-                    m.gpu
-                )?;
+                writeln!(w, "steady,{},{:.1},{:.1}", i + 1, m.ws, m.priv_mb)?;
             }
             log::info!(
-                "chunk {}/{}: WS {:.0} priv {:.0} gpu {:.0}",
+                "chunk {}/{}: WS {:.0} priv {:.0}",
                 i + 1,
                 args.chunks,
                 m.ws,
                 m.priv_mb,
-                m.gpu
             );
         }
     }
@@ -334,47 +311,43 @@ fn main() -> Result<()> {
         // Тренды: срез после прогрева (первая точка) к концу
         let slope_ws = slope(&steady_pts_ws) * 1000.0; // МБ / 1000 чанков
         let slope_priv = slope(&steady_pts_priv) * 1000.0;
-        let slope_gpu = slope(&steady_pts_gpu) * 1000.0;
         println!("stress | {tag} | {model_name} | {dev} | phrases {nph} | load {load:.1}s | warmup {warm:.1}s ({wu} chunks)",
             tag = args.tag, model_name = model_name, dev = args.device, nph = corpus.len(),
             load = load_s, warm = warmup_s, wu = args.warmup);
         println!("stress | chunks {n} | mean {mean:.3}s p95 {p95:.3}s | audio {audio:.1}s in {total:.1}s | RTF {rtf:.3} ({x:.1}x)",
             n = args.chunks, mean = mean, p95 = p95(times), audio = audio_secs, total = total_s, rtf = rtf,
             x = if rtf > 0.0 { 1.0 / rtf } else { 0.0 });
-        println!("stress | mem: after-warmup WS {ws0:.0}/priv {pr0:.0}/gpu {g0:.0} MB -> end WS {ws1:.0}/priv {pr1:.0}/gpu {g1:.0} MB",
-            ws0 = mem_warm.ws, pr0 = mem_warm.priv_mb, g0 = mem_warm.gpu,
-            ws1 = mem1.ws, pr1 = mem1.priv_mb, g1 = mem1.gpu);
-        println!("stress | trend (МНК, МБ/1000 чанков): WS {sws:+.1} | private {spr:+.1} | gpu {sgpu:+.1}",
-            sws = slope_ws, spr = slope_priv, sgpu = slope_gpu);
-        println!("stress | after drop: WS {ws:.0} MB, private {pr:.0} MB, gpu {g:.0} MB (возврат: WS {dws:+.0}, priv {dpr:+.0}, gpu {dg:+.0})",
-            ws = mem_after_drop.ws, pr = mem_after_drop.priv_mb, g = mem_after_drop.gpu,
-            dws = mem_after_drop.ws - mem1.ws, dpr = mem_after_drop.priv_mb - mem1.priv_mb,
-            dg = mem_after_drop.gpu - mem1.gpu);
+        println!("stress | mem: after-warmup WS {ws0:.0}/priv {pr0:.0} MB -> end WS {ws1:.0}/priv {pr1:.0} MB",
+            ws0 = mem_warm.ws, pr0 = mem_warm.priv_mb,
+            ws1 = mem1.ws, pr1 = mem1.priv_mb);
+        println!(
+            "stress | trend (МНК, МБ/1000 чанков): WS {sws:+.1} | private {spr:+.1}",
+            sws = slope_ws,
+            spr = slope_priv
+        );
+        println!("stress | after drop: WS {ws:.0} MB, private {pr:.0} MB (возврат: WS {dws:+.0}, priv {dpr:+.0})",
+            ws = mem_after_drop.ws, pr = mem_after_drop.priv_mb,
+            dws = mem_after_drop.ws - mem1.ws, dpr = mem_after_drop.priv_mb - mem1.priv_mb);
         if let Some(p) = &args.csv {
             // дописываем финальные строки
             drop(csv);
             use std::io::Write;
             let mut w = std::fs::OpenOptions::new().append(true).open(p)?;
+            writeln!(w, "end,{},{:.1},{:.1}", args.chunks, mem1.ws, mem1.priv_mb)?;
             writeln!(
                 w,
-                "end,{},{:.1},{:.1},{:.1}",
-                args.chunks, mem1.ws, mem1.priv_mb, mem1.gpu
-            )?;
-            writeln!(
-                w,
-                "after_drop,{},{:.1},{:.1},{:.1}",
-                args.chunks, mem_after_drop.ws, mem_after_drop.priv_mb, mem_after_drop.gpu
+                "after_drop,{},{:.1},{:.1}",
+                args.chunks, mem_after_drop.ws, mem_after_drop.priv_mb
             )?;
         }
     } else {
-        println!("| {tag} | {model_name} | {dev} | {steps} | {threads} | {load:.1} | {warm:.1} | {mean:.3} | {p95:.3} | {audio:.1} | {total:.1} | {rtf:.3} | {ws:.0} | {priv:.0} | {vram:.0} |",
+        println!("| {tag} | {model_name} | {dev} | {steps} | {threads} | {load:.1} | {warm:.1} | {mean:.3} | {p95:.3} | {audio:.1} | {total:.1} | {rtf:.3} | {ws:.0} | {priv:.0} |",
             tag = args.tag, model_name = model_name,
             dev = args.device, steps = args.decode_steps, threads = args.threads,
             load = load_s, warm = warmup_s, mean = mean, p95 = p95(times.clone()),
             audio = audio_secs, total = total_s, rtf = rtf,
             ws = mem1.ws - mem0.ws,
             priv = mem1.priv_mb - mem0.priv_mb,
-            vram = app_core::diagnostics::vram_used_mb(app_core::diagnostics::pid()),
         );
         eprintln!(
             "load {load_s:.1}s, warmup {} in {warmup_s:.1}s, {} chunks: mean {mean:.3}s p95 {:.3}s, audio {audio_secs:.1}s in {total_s:.1}s, RTF {rtf:.3} ({:.1}x), peak WS {:.0} MB",

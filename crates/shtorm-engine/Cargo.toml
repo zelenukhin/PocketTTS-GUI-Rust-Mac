@@ -1,14 +1,9 @@
 [package]
 name = "shtorm-engine"
-description = "Shtorm PocketTTS RU ONNX engine (FP32, CPU/CUDA), derived from teratts-android rust/src/pocket.rs"
+description = "Shtorm PocketTTS RU ONNX engine (FP32, CPU), derived from teratts-android rust/src/pocket.rs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-
-[features]
-default = []
-# Диагностический доступ к TF32. В обычной сборке use_tf32=0 принудительно.
-diag-tf32 = []
 
 [dependencies]
 # Тот же пин, что и в teratts-android (rust/Cargo.toml, commit edb614e):
@@ -18,15 +13,6 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = [
     "load-dynamic",
     "ndarray",
     "half",
-] }
-
-[target.'cfg(windows)'.dependencies]
-# CUDA EP — только Windows-сборка (GPU NVIDIA).
-ort = { version = "=2.0.0-rc.11", default-features = false, features = [
-    "load-dynamic",
-    "ndarray",
-    "half",
-    "cuda",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

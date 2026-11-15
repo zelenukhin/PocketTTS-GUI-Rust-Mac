@@ -14,7 +14,7 @@
 //! молча запускала GUI).
 //!
 //! G6.2.3: release-бинар собирается подсистемой Windows GUI — консольное
-//! окно не открывается ни при обычном запуске, ни у дочерних CUDA-процессов.
+//! окно не открывается ни при обычном запуске, ни у дочерних процессов.
 //! Диагностика `--portable-*` читается через явно перенаправленные
 //! stdout/stderr (System.Diagnostics.Process, PowerShell-конвейер, pipes);
 //! ошибки CLI при запуске без потоков (двойной клик) показываются
@@ -38,8 +38,7 @@ use pockettts_gui_rust::job::{
 };
 use pockettts_gui_rust::resources;
 use pockettts_gui_rust::settings::{
-    legacy_settings_path, load_settings, settings_path, DeviceChoice, GuiSettings,
-    OutputFormatChoice,
+    legacy_settings_path, load_settings, settings_path, GuiSettings, OutputFormatChoice,
 };
 
 const FALLBACK_TEXT: &str =
@@ -178,13 +177,6 @@ fn load_portable_settings() -> Result<GuiSettings, String> {
 }
 
 fn apply_overrides(s: &mut GuiSettings, args: &[String]) {
-    if let Some(dev) = arg_value(args, "--device") {
-        s.device = if dev.eq_ignore_ascii_case("cuda") {
-            DeviceChoice::Cuda
-        } else {
-            DeviceChoice::Cpu
-        };
-    }
     if let Some(fmt) = arg_value(args, "--format") {
         s.format = match fmt.to_ascii_lowercase().as_str() {
             "mp3" => OutputFormatChoice::Mp3,
@@ -246,7 +238,6 @@ fn portable_check(args: &[String]) -> i32 {
         }
     }
     println!("MODEL CHOICE: {:?}", s.model);
-    println!("DEVICE: {:?}", s.device);
     if ok {
         println!("PORTABLE CHECK OK");
         0
@@ -340,8 +331,8 @@ fn portable_selftest(args: &[String], batch: bool) -> i32 {
 /// G6.2: headless-проверка гибридного пула 2×2 на fake-движке. Создаёт шесть
 /// файлов, принудительно включает режим «Максимальная скорость» и
 /// движок-заглушку (`SHTORM_G62_FAKE=1`): настоящие два дочерних процесса и
-/// Named Pipe IPC, НО без загрузки ONNX/CUDA (на любой машине). Проверяет:
-/// все 6 WAV готовы, процессов CUDA 2, воркеров 4, дочерние процессы
+/// IPC, НО без загрузки ONNX (на любой машине). Проверяет:
+/// все 6 WAV готовы, процессов 2, воркеров 4, дочерние процессы
 /// завершились (execute_batch не возвращается раньше).
 fn portable_selftest_hybrid(args: &[String]) -> i32 {
     let mut s = match load_portable_settings() {
@@ -352,11 +343,8 @@ fn portable_selftest_hybrid(args: &[String]) -> i32 {
         }
     };
     apply_overrides(&mut s, args);
-    // Путь гибрида включается для пакетного CUDA; fake-движок GPU не трогает.
-    s.device = DeviceChoice::Cuda;
-    s.device_id = 0;
-    // G6.6: мультипроцесс 2×2 — производительная конфигурация CUDA
-    s.parallel_cuda = pockettts_gui_rust::settings::ParallelSettings {
+    // G6.6: мультипроцесс 2×2 — производительная конфигурация
+    s.parallel_cpu = pockettts_gui_rust::settings::ParallelSettings {
         profile: pockettts_gui_rust::settings::ParallelProfile::Productive,
         processes: 2,
         workers_per_process: 2,
@@ -394,7 +382,7 @@ fn portable_selftest_hybrid(args: &[String]) -> i32 {
         .to_string();
     println!("HYBRID SOURCE: {}", src.display());
     println!("HYBRID OUT: {}", s.out_dir);
-    // fake-движок: тишина через настоящий sink, без ONNX/CUDA
+    // fake-движок: тишина через настоящий sink, без ONNX
     std::env::set_var("SHTORM_G62_FAKE", "1");
     let cancel = Arc::new(AtomicBool::new(false));
     let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|ev| {

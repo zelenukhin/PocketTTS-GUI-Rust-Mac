@@ -29,9 +29,7 @@ use crate::batch::{
     PreparedFile,
 };
 use crate::resources;
-use crate::settings::{
-    DeviceChoice, GuiSettings, OutputFormatChoice, ParallelProfile, ParallelSettings,
-};
+use crate::settings::{GuiSettings, OutputFormatChoice, ParallelSettings};
 
 // G4: единый резолвер ресурсов; реэкспорт сохраняет существующий API/тесты.
 pub use crate::resources::{find_project_root, resolve_ort_dylib, resolve_ort_dylib_in};
@@ -304,10 +302,7 @@ pub fn pipeline_options(
         model_dir,
         // относительный голос — от каталога exe (портативный запуск)
         voice: resources::resolve_user_path(&s.voice_wav),
-        device: match s.device {
-            DeviceChoice::Cpu => Device::Cpu,
-            DeviceChoice::Cuda => Device::cuda(s.device_id),
-        },
+        device: Device::Cpu,
         threads: s.threads as usize,
         // G6.3: точность графов из выбранного варианта модели; каждый Pocket
         // задания (пул/гибрид/дочерние процессы) грузит одни и те же файлы.
@@ -426,7 +421,7 @@ pub fn create_dir_all_no_reparse(path: &Path) -> Result<()> {
 }
 
 /// Уже инициализированная DLL (ORT грузится в процесс один раз — смена
-/// CPU/CUDA требует перезапуска GUI; честная ошибка вместо тихого фолбэка).
+/// требует перезапуска GUI; честная ошибка вместо тихого фолбэка).
 static ORT_LOADED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Сравнение путей без учёта регистра на Windows и хвостовых разделителей.
@@ -450,7 +445,7 @@ fn ort_init_needed(dll: &Path, loaded: Option<&Path>) -> Result<bool> {
     match loaded {
         Some(prev) if same_path(prev, dll) => Ok(false),
         Some(prev) => bail!(
-            "onnxruntime уже загружен с {} — для смены CPU/CUDA перезапустите приложение",
+            "onnxruntime уже загружен с {} — для смены библиотеки перезапустите приложение",
             prev.display()
         ),
         None => Ok(true),
@@ -458,7 +453,7 @@ fn ort_init_needed(dll: &Path, loaded: Option<&Path>) -> Result<bool> {
 }
 
 /// Добавить каталоги в НАЧАЛО PATH без повторов (повторное задание на том же
-/// runtime не раздувает PATH CUDA-каталогами). None — PATH уже содержит всё.
+/// runtime). None — PATH уже содержит всё.
 fn merge_path_prepend(old: &std::ffi::OsStr, prepend: &[PathBuf]) -> Option<std::ffi::OsString> {
     let existing: Vec<PathBuf> = std::env::split_paths(old).collect();
     let mut front: Vec<PathBuf> = Vec::new();
@@ -507,28 +502,20 @@ pub fn setup_ort_environment(s: &GuiSettings) -> Result<()> {
             Some(v) => std::env::set_var("PATH", v),
             None => std::env::remove_var("PATH"),
         }
-        // G5: подсказка по устройству — частая причина сбоя загрузки ORT.
-        let hint = match s.device {
-            DeviceChoice::Cuda => {
-                "проверьте драйвер NVIDIA и наличие CUDA/cuDNN DLL рядом с onnxruntime.dll; \
-                 при нехватке VRAM уменьшите воркеров или выберите CPU"
-            }
-            DeviceChoice::Cpu => {
-                "проверьте VC++ runtime (vcruntime140.dll и соседние) и целостность onnxruntime.dll"
-            }
-        };
-        bail!("ort::init() не удалось (DLL: {}); {hint}", dll.display());
+        // G5: подсказка — частая причина сбоя загрузки ORT.
+        let hint = "проверьте целостность onnxruntime dylib/dll и её разрядность (arm64 для macOS)";
+        bail!(
+            "ort::init() не удалось (библиотека: {}); {hint}",
+            dll.display()
+        );
     }
     let _ = ORT_LOADED.set(dll);
     Ok(())
 }
 
 /// Устройство строкой для журналов (как CLI).
-fn device_label(s: &GuiSettings) -> String {
-    match s.device {
-        DeviceChoice::Cpu => "cpu".into(),
-        DeviceChoice::Cuda => format!("cuda {}", s.device_id),
-    }
+fn device_label(_s: &GuiSettings) -> String {
+    "cpu".into()
 }
 
 /// Выполнить задание синтеза (рабочий поток; UI получает события через
@@ -920,7 +907,7 @@ fn execute_job_chunk_pipeline(
 /// G3/G6.1: пакетный прогон. Снимок файлов строится ДО первого синтеза
 /// (`plan_batch`), предзапусковые проверки — ДО запуска воркеров
 /// (`preflight_batch`). Два пути выполнения:
-/// - **Постоянный пул (G6.1)**: пакетный CUDA с ≥2 файлами-кандидатами —
+/// - **Постоянный пул (G6.1)**: пакет с ≥2 файлами-кандидатами —
 ///   N воркеров, каждый со своим Pocket, загруженным ОДИН раз на весь пакет;
 ///   один файл целиком обрабатывает один воркер; общая динамическая очередь.
 ///   Диагностический откат на прежний пофайловый путь — `SHTORM_GUI_BATCH_POOL=0`.
@@ -999,7 +986,7 @@ pub fn execute_batch(
     } else {
         0
     };
-    // G6.6: единая модель P/W/F/T для CPU и CUDA. Запрошенная конфигурация
+    // G6.6: единая модель P/W/F/T. Запрошенная конфигурация
     // протоколируется ДО префлайтов; любое отклонение фактической топологии
     // от запрошенной объясняется в журнале явно (молчаливой подмены нет).
     emit(JobEvent::Log(format!(
@@ -1200,8 +1187,6 @@ fn execute_batch_sequential(
     )
 }
 
-// G6.7.1: методика расчёта потребности VRAM (N×2355 МБ + запас 900/1500 МБ)
-// вынесена в единую чистую функцию `settings::vram_need_mb` — GUI и этот
 // префлайт больше не могут разойтись по формулам/единицам измерения.
 // Префлайт — НЕ абсолютная защита от OOM, а способ заранее выбрать
 // экономную конфигурацию (обоснование запасов — замеры P2B.3).
@@ -1221,7 +1206,7 @@ pub(crate) enum BatchTopology {
     /// G6.6 (диагностический, SHTORM_GUI_G66_FILE_POOL=1): файловый пул —
     /// файлы параллельно, каждый целиком на одном Pocket.
     InProcessFilePool { workers: usize },
-    /// G6.7-C: дочерние рабочие процессы с Pocket (CPU и CUDA; Named
+    /// G6.7-C: дочерние рабочие процессы с Pocket (Named
     /// Pipes/Job Object/watchdog): `children` × `workers_per_child`;
     /// диспетчер держит не более `max_chunks` чанков текущего файла.
     MultiProcess {
@@ -1242,11 +1227,9 @@ pub(crate) enum BatchTopology {
 ///   Pocket создаются — топологию задаёт память процессов), диспетчер
 ///   ограничивает одновременные чанки значением C;
 /// - диагностический файловый пул G6.6 — только SHTORM_GUI_G66_FILE_POOL=1;
-/// - CUDA: VRAM-префлайт по существующей методике; авто-снижение (профиль
-///   «Оптимальный») — с явной записью; явный выбор при нехватке VRAM в
 ///   мультипроцессе НЕ запускается — явный откат на пул с объяснением.
 fn decide_topology(
-    settings: &GuiSettings,
+    _settings: &GuiSettings,
     cfg: &ParallelSettings,
     actionable: usize,
     pool_allowed: bool,
@@ -1281,63 +1264,12 @@ fn decide_topology(
     let c = (cfg.max_concurrent_chunks as usize).clamp(1, pockets_total);
     if cfg.processes == 1 {
         // однопроцессный чанк-пул: лишние Pocket сверх C не создаются
-        let mut pockets = (cfg.workers_per_process as usize).min(c).max(1);
-        if settings.device == DeviceChoice::Cuda {
-            if let Some(free) = vram_free_or_warn(settings, emit) {
-                let need = crate::settings::vram_need_mb(pockets as u32, false) as f64;
-                if free < need {
-                    if cfg.profile == ParallelProfile::Optimal && pockets > 1 {
-                        emit(JobEvent::Log(format!(
-                            "VRAM-префлайт: свободно {free:.0} МБ < {need:.0} МБ — профиль \
-                             «Оптимальный»: 1 воркер (один постоянный Pocket)"
-                        )));
-                        pockets = 1;
-                    } else {
-                        emit(JobEvent::Log(format!(
-                            "ВНИМАНИЕ: VRAM-префлайт: свободно {free:.0} МБ < {need:.0} МБ — \
-                             конфигурация {pockets} Pocket может не загрузиться (ошибка загрузки \
-                             завершит пакет с диагнозом)"
-                        )));
-                    }
-                }
-            }
-        }
+        let pockets = (cfg.workers_per_process as usize).min(c).max(1);
         return BatchTopology::InProcessChunkPool { pockets };
     }
     // мультипроцесс: все P×W Pocket создаются в дочерних процессах
     let children = cfg.processes as usize;
     let w = cfg.workers_per_process as usize;
-    if settings.device == DeviceChoice::Cuda {
-        if let Some(free) = vram_free_or_warn(settings, emit) {
-            let need = crate::settings::vram_need_mb(pockets_total as u32, true) as f64;
-            if free < need {
-                let fallback = w.min(2);
-                emit(JobEvent::Log(format!(
-                    "ВНИМАНИЕ: запрошено {children} процессов × {w} Pocket (нужно ~{need:.0} МБ \
-                     VRAM, свободно {free:.0} МБ) — конфигурация НЕ запускается, используется \
-                     однопроцессный чанк-пул на {fallback} Pocket. Освободите VRAM и запустите \
-                     пакет снова"
-                )));
-                return BatchTopology::InProcessChunkPool {
-                    pockets: fallback.min(c).max(1),
-                };
-            }
-            emit(JobEvent::Log(format!(
-                "VRAM-префлайт {children}×{w}: свободно {free:.0} МБ ≥ {need:.0} МБ — запуск \
-                 {pockets_total} Pocket ({children} процесса × {w} воркера), до {c} чанков \
-                 одновременно"
-            )));
-        } else {
-            emit(JobEvent::Log(
-                "ВНИМАНИЕ: мультипроцессный CUDA: свободную VRAM проверить не удалось \
-                 (nvidia-smi недоступен) — используется однопроцессный чанк-пул"
-                    .into(),
-            ));
-            return BatchTopology::InProcessChunkPool {
-                pockets: w.min(2).min(c).max(1),
-            };
-        }
-    }
     BatchTopology::MultiProcess {
         children,
         workers_per_child: w,
@@ -1345,31 +1277,8 @@ fn decide_topology(
     }
 }
 
-/// VRAM-префлайт; fake-режим (тесты IPC без GPU) пропускает проверку.
-/// None — nvidia-smi недоступен (уже с журнальным сообщением).
-fn vram_free_or_warn(
-    settings: &GuiSettings,
-    emit: &Arc<dyn Fn(JobEvent) + Send + Sync>,
-) -> Option<f64> {
-    if std::env::var("SHTORM_G62_FAKE").as_deref() == Ok("1") {
-        emit(JobEvent::Log(
-            "ВНИМАНИЕ: SHTORM_G62_FAKE=1 — движок-заглушка без ONNX (диагностика IPC); \
-             VRAM-префлайт пропущен"
-                .into(),
-        ));
-        return Some(f64::INFINITY);
-    }
-    let free = app_core::diagnostics::gpu_free_mb(settings.device_id);
-    if free.is_none() {
-        emit(JobEvent::Log(
-            "ВНИМАНИЕ: свободную VRAM проверить не удалось (nvidia-smi недоступен)".into(),
-        ));
-    }
-    free
-}
-
 /// G6.2/G6.6: пакет на мультипроцессном пуле — `children` дочерних рабочих
-/// процессов × `workers_per_child` постоянных Pocket (CPU и CUDA; гибридная
+/// процессов × `workers_per_child` постоянных Pocket (гибридная
 /// инфраструктура G6.2: Named Pipes, Job Object, watchdog, безопасная
 /// отмена). Диспетчер держит не более `max_active_files` файлов одновременно.
 /// ONNX грузится ТОЛЬКО в дочерних процессах. События воркеров
@@ -1526,7 +1435,7 @@ fn execute_batch_hybrid(
     // --- запуск дочерних процессов и диспетчеризация ---
     let log_emit = Arc::clone(emit);
     // G6.2.1 FAIL-CLOSED: без действующего KILL_ON_JOB_CLOSE 2×2 не стартует.
-    // Проверка ДО первого процесса: CUDA-загрузок и сирот не возникает.
+    // Проверка ДО первого процесса: сиротских процессов не возникает.
     let job_guard = ChildJobGuard::new();
     if let Err(e) = job_guard.ready() {
         let msg = format!(
@@ -1747,7 +1656,7 @@ fn batch_file_prepare_paths(s: &GuiSettings, out_path: &Path, model_dir: &Path) 
     ensure_output_path_safe(s, out_path, model_dir)
 }
 
-/// G6.1/G6.6: пакет на ПОСТОЯННОМ пуле воркеров (CPU и CUDA). Pocket
+/// G6.1/G6.6: пакет на ПОСТОЯННОМ пуле воркеров. Pocket
 /// загружается ровно один раз на воркера (на весь пакет); каждый файл
 /// целиком обрабатывает один воркер; файлы распределяет общая динамическая
 /// очередь. `workers` — фактическое число Pocket (решение `decide_topology`,
@@ -2667,8 +2576,6 @@ mod tests {
     fn pipeline_options_carries_all_settings() {
         let s = GuiSettings {
             voice_wav: "/v/voice.wav".into(),
-            device: DeviceChoice::Cuda,
-            device_id: 1,
             threads: 3,
             seed: 123456,
             temperature: 0.55,
@@ -2691,7 +2598,6 @@ mod tests {
         let o = pipeline_options(&s, dir.clone(), Some(rules.clone()));
         assert_eq!(o.model_dir, dir);
         assert_eq!(o.voice, PathBuf::from("/v/voice.wav"));
-        assert!(o.device.is_cuda());
         assert_eq!(o.threads, 3);
         assert_eq!(o.seed, Some(123456));
         assert_eq!(o.temperature, 0.55);
@@ -2891,21 +2797,9 @@ mod tests {
         let (got, prepend) = resolve_ort_dylib_in(Path::new("C:/no-such-root"), &s).unwrap();
         assert_eq!(got, dll);
         assert!(prepend.is_empty(), "CPU не требует PATH");
-        // CUDA: явный DLL -> его каталог в PATH (providers рядом)
-        let gpu = d.join("onnxruntime-gpu.dll");
-        std::fs::write(&gpu, b"dll").unwrap();
-        let s = GuiSettings {
-            device: DeviceChoice::Cuda,
-            ort_gpu_dll: gpu.display().to_string(),
-            ..s
-        };
-        let (got, prepend) = resolve_ort_dylib_in(Path::new("C:/no-such-root"), &s).unwrap();
-        assert_eq!(got, gpu);
-        assert_eq!(prepend, vec![d.clone()]);
         // отсутствующий явный путь — ошибка без фолбэка
         let s = GuiSettings {
-            device: DeviceChoice::Cuda,
-            ort_gpu_dll: d.join("missing.dll").display().to_string(),
+            ort_cpu_dll: d.join("missing.dylib").display().to_string(),
             ..Default::default()
         };
         assert!(resolve_ort_dylib_in(Path::new("C:/no-such-root"), &s).is_err());
@@ -2992,17 +2886,17 @@ mod tests {
         assert!(format!("{err:#}").contains("перезапустите"), "{err:#}");
     }
 
-    /// PATH не раздувается: каталоги CUDA добавляются один раз, повторное
+    /// PATH не раздувается: каталоги добавляются один раз, повторное
     /// слияние уже присутствующих путей ничего не меняет.
     #[test]
     fn path_prepend_is_deduped_and_idempotent() {
-        let old = std::env::join_paths([Path::new("a"), Path::new("cuda")]).unwrap();
-        let prepend = vec![PathBuf::from("cuda"), PathBuf::from("b")];
+        let old = std::env::join_paths([Path::new("a"), Path::new("ort")]).unwrap();
+        let prepend = vec![PathBuf::from("ort"), PathBuf::from("b")];
         let merged = merge_path_prepend(&old, &prepend).expect("b добавляется");
         let parts: Vec<String> = std::env::split_paths(&merged)
             .map(|p| p.to_string_lossy().to_string())
             .collect();
-        assert_eq!(parts, vec!["b", "a", "cuda"], "cuda не дублируется");
+        assert_eq!(parts, vec!["b", "a", "ort"], "ort не дублируется");
         assert!(
             merge_path_prepend(&merged, &prepend).is_none(),
             "повторное применение — no-op"
@@ -3255,7 +3149,7 @@ mod tests {
         assert_eq!(report.skipped(), 2);
     }
 
-    // ===== G6.1.1: порядок пакетных событий (без ORT/CUDA — чистые события) =====
+    // ===== G6.1.1: порядок пакетных событий (без ORT — чистые события) =====
 
     /// Сбор событий execute_batch в Vec (для проверок порядка).
     fn collect_events(
@@ -3418,7 +3312,6 @@ mod tests {
     // ===== G6.7: real-батарея единого чанк-пула (модели + ORT DLL) =====
     // Запуск (по одному устройству на процесс):
     //   cargo test -p pockettts-gui-rust --release --lib real_g67_cpu -- --ignored --nocapture
-    //   SHTORM_GUI_TEST_DEVICE=cuda cargo test ... real_g67_cuda -- --ignored --nocapture
 
     fn g67_parallel(p: u32, w: u32, c: u32, t: u32) -> crate::settings::ParallelSettings {
         crate::settings::ParallelSettings {
@@ -3462,13 +3355,11 @@ mod tests {
     #[test]
     #[ignore = "реальный синтез: модели + ORT DLL; 2 прогона"]
     fn real_g67_climit_effect() {
-        let device = test_device();
         let text = g67_long_text(24);
         let run = |c: u32| {
             let d = tmpdir(&format!("g67_c{c}"));
             let mut s = real_settings(OutputFormatChoice::Wav, &d);
-            s.device = device;
-            s.set_parallel_config(device, g67_parallel(1, 4, c, 4));
+            s.set_parallel_config(g67_parallel(1, 4, c, 4));
             s.text_file = d.join("book.txt").display().to_string();
             std::fs::write(d.join("book.txt"), &text).unwrap();
             let out = derive_out_path(&s);
@@ -3489,18 +3380,10 @@ mod tests {
         };
         let w1 = run(1);
         let w4 = run(4);
-        match device {
-            DeviceChoice::Cpu => assert!(
-                w4 < w1 * 0.85,
-                "CPU: C=4 ({w4:.1} с) должен быть ощутимо быстрее C=1 ({w1:.1} с)"
-            ),
-            // CUDA одиночный TXT latency-bound (P2B.2: воркеры в одном
-            // процессе дают на одиночном файле лишь единицы процентов) —
-            // фиксируем факт, без жёсткого ассерта на кратно меньшее время
-            DeviceChoice::Cuda => eprintln!(
-                "[g67_climit] CUDA: C=1 {w1:.1} с, C=4 {w4:.1} с (одиночный файл                  latency-bound — выигрыш от C на одиночном TXT мал по P2B.2)"
-            ),
-        }
+        assert!(
+            w4 < w1 * 0.85,
+            "C=4 ({w4:.1} с) должен быть ощутимо быстрее C=1 ({w1:.1} с)"
+        );
     }
 
     /// G6.7 real: сравнение G6.7 (последовательные файлы, параллельные
@@ -3510,7 +3393,6 @@ mod tests {
     #[test]
     #[ignore = "реальный бенчмарк: модели + ORT DLL; 2 прогона"]
     fn real_g67_bench_vs_g66() {
-        let device = test_device();
         // фиксированный корпус: 12 файлов по 4 чанка (сопоставимо с main12)
         let corpus = tmpdir("g67_bench_corpus");
         let src = corpus.join("src");
@@ -3526,8 +3408,7 @@ mod tests {
             let out = d.join("out");
             std::fs::create_dir_all(&out).unwrap();
             let mut s = real_settings(OutputFormatChoice::Wav, &out);
-            s.device = device;
-            s.set_parallel_config(device, g67_parallel(1, 2, 2, 4));
+            s.set_parallel_config(g67_parallel(1, 2, 2, 4));
             s.clamped();
             let noop: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
             let t0 = Instant::now();
@@ -3544,7 +3425,7 @@ mod tests {
         let w66 = run("g66_files", true);
         let ratio = w67 / w66;
         eprintln!(
-            "[g67_bench] G6.7 чанк-пул {w67:.1} с vs G6.6 файловый пул {w66:.1} с              (×{ratio:.2}; устройство {device:?})"
+            "[g67_bench] G6.7 чанк-пул {w67:.1} с vs G6.6 файловый пул {w66:.1} с (×{ratio:.2})"
         );
     }
 
@@ -3553,14 +3434,12 @@ mod tests {
     #[test]
     #[ignore = "реальный синтез: модели + ORT DLL; ~3 мин CPU"]
     fn real_g67_single_txt_pool_parity() {
-        let device = test_device();
         let text = g67_long_text(24);
 
         // новый путь: чанк-пул 1×2/C2/T4
         let d1 = tmpdir("g67_new");
         let mut s1 = real_settings(OutputFormatChoice::Wav, &d1);
-        s1.device = device;
-        s1.set_parallel_config(device, g67_parallel(1, 2, 2, 4));
+        s1.set_parallel_config(g67_parallel(1, 2, 2, 4));
         s1.text_file = d1.join("book.txt").display().to_string();
         std::fs::write(d1.join("book.txt"), &text).unwrap();
         let out1 = derive_out_path(&s1);
@@ -3579,7 +3458,6 @@ mod tests {
         std::env::set_var("SHTORM_GUI_G66_FILE_POOL", "1");
         let d2 = tmpdir("g67_old");
         let mut s2 = real_settings(OutputFormatChoice::Wav, &d2);
-        s2.device = device;
         s2.threads = 4;
         s2.workers = Some(2);
         s2.text_file = d2.join("book.txt").display().to_string();
@@ -3630,10 +3508,8 @@ mod tests {
         for i in 0..files {
             std::fs::write(src.join(format!("f{i:02}.txt")), g67_long_text(2)).unwrap();
         }
-        let device = test_device();
         let mut s = real_settings(OutputFormatChoice::Wav, &out);
-        s.device = device;
-        s.set_parallel_config(device, g67_parallel(p, w, c, t));
+        s.set_parallel_config(g67_parallel(p, w, c, t));
         s.clamped();
         let events: Arc<std::sync::Mutex<Vec<JobEvent>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3716,30 +3592,19 @@ mod tests {
 
     // ============ реальные прогоны (нужны модели + ORT DLL + ffmpeg) ============
     // Запускать ПО ОДНОМУ устройству на процесс (ORT грузится в процесс
-    // один раз; смена CPU/CUDA внутри процесса невозможна — честная ошибка):
+    // один раз; смена библиотеки внутри процесса невозможна — честная ошибка):
     //   cargo test -p pockettts-gui-rust --release --lib real_matrix -- --ignored --nocapture
-    //   SHTORM_GUI_TEST_DEVICE=cuda cargo test -p pockettts-gui-rust --release --lib real_matrix -- --ignored --nocapture
 
     const REAL_ONNX_BASE: &str = r"C:\Users\<user>\Downloads\pocket_tts_android\build\onnx";
     const REAL_VOICE: &str = r"C:\PocketTTS-GUI\examples\Microsoft Brian Speed 1.wav";
     const REAL_TEXT: &str = "Стр+елки час+ов показ+ывали п+олночь, а стрелк+и заст+ыли. Вт+орое предложение для над+ёжности прогона. Тр+етий хв+остик текста.";
     const REAL_FFMPEG: &str = r"C:\PocketTTS-GUI\ffmpeg\ffmpeg.exe";
 
-    fn test_device() -> DeviceChoice {
-        if std::env::var("SHTORM_GUI_TEST_DEVICE").as_deref() == Ok("cuda") {
-            DeviceChoice::Cuda
-        } else {
-            DeviceChoice::Cpu
-        }
-    }
-
     fn real_settings(fmt: OutputFormatChoice, out_dir: &Path) -> GuiSettings {
         let mut s = GuiSettings {
             model: ModelChoice::Slow,
             onnx_base: REAL_ONNX_BASE.into(),
             voice_wav: REAL_VOICE.into(),
-            device: test_device(),
-            device_id: 0,
             threads: 4,
             seed: 42,
             temperature: 0.3,
@@ -3753,10 +3618,7 @@ mod tests {
             pause_scale: 1.0,
             paragraph_pause_s: 0.9,
             max_tokens: 40,
-            workers: Some(match test_device() {
-                DeviceChoice::Cpu => 2,
-                DeviceChoice::Cuda => 1,
-            }),
+            workers: Some(2),
             format: fmt,
             out_dir: out_dir.display().to_string(),
             ..Default::default()
@@ -3767,6 +3629,17 @@ mod tests {
             s.mp3_preset = "-V2 (Высокое)".into();
             s.opus_preset = "opus 64k".into();
         }
+        s.clamped();
+        s
+    }
+
+    /// Базовые настройки real-тестов на корпусе P2B.3 (main12).
+    fn p2b3_settings(out_dir: &Path, workers: Option<u32>) -> GuiSettings {
+        let mut s = real_settings(OutputFormatChoice::Wav, out_dir);
+        s.voice_wav = P2B_VOICE.into();
+        s.max_tokens = 50;
+        s.seed = 42;
+        s.workers = workers;
         s.clamped();
         s
     }
@@ -3807,7 +3680,6 @@ mod tests {
         std::fs::write(out.join("a.wav"), b"keep").unwrap();
 
         let mut s = real_settings(OutputFormatChoice::Wav, &out);
-        s.device = DeviceChoice::Cpu;
         s.workers = Some(2);
         s.clamped();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3886,7 +3758,6 @@ mod tests {
         .unwrap();
 
         let mut s = real_settings(OutputFormatChoice::Wav, &out);
-        s.device = DeviceChoice::Cpu;
         s.model = ModelChoice::FastInt8;
         s.workers = Some(2);
         s.clamped();
@@ -3937,66 +3808,16 @@ mod tests {
         );
     }
 
-    /// G6.6: короткий реальный тест НОВОЙ ручной конфигурации CUDA —
-    /// мультипроцесс 2×1/T4 (2 процесса × 1 Pocket, F=2) на поднаборе из
-    /// 4 файлов main12. WAV обязаны совпадать побитово с пулом 1×2/T4
-    /// (равный T). Прогон 1×2/T4 на том же поднаборе — внутренний эталон.
-    /// 2×2/T4 покрыт real_batch_cuda_hybrid, 1×2/T4 — real_batch_cuda_pool.
-    #[test]
-    #[ignore = "реальный CUDA: модели + ORT GPU DLL (~3 мин)"]
-    fn real_batch_cuda_manual_g66() {
-        let parts = p2b3_parts();
-        let src_dir = {
-            let d = tmpdir("g66_cuda_short");
-            std::fs::create_dir_all(&d).unwrap();
-            for p in &parts[..4] {
-                std::fs::copy(p, d.join(p.file_name().unwrap())).unwrap();
-            }
-            d
-        };
-        let run = |tag: &str, cfg: crate::settings::ParallelSettings| -> Vec<(String, Vec<u8>)> {
-            let d = tmpdir(tag);
-            let mut s = p2b3_settings(&d, None);
-            s.out_dir = d.join("out").display().to_string();
-            s.parallel_cuda = cfg.clamped_for_device(DeviceChoice::Cuda);
-            s.clamped();
-            let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-            let t0 = Instant::now();
-            let res = execute_batch(&s, &src_dir, &Arc::new(AtomicBool::new(false)), &emit);
-            eprintln!(
-                "[{tag}] {} | {:.1} с | {}",
-                res.status.label(),
-                t0.elapsed().as_secs_f32(),
-                res.summary
-            );
-            assert_eq!(res.status, JobStatus::Completed, "{}", res.summary);
-            let rep = res.batch.expect("отчёт");
-            assert_eq!(rep.completed(), 4, "{}", rep.summary());
-            read_batch_wavs(&d.join("out"))
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-        let ref_wavs = run("g66_cuda_ref_1x2", ps_custom(1, 2, 2, 4));
-        let mp_wavs = run("g66_cuda_2x1", ps_custom(2, 1, 2, 4));
-        assert_eq!(ref_wavs.len(), 4);
-        assert_eq!(mp_wavs.len(), 4);
-        for ((name_r, bytes_r), (name_m, bytes_m)) in ref_wavs.iter().zip(mp_wavs.iter()) {
-            assert_eq!(name_r, name_m);
-            assert_eq!(
-                bytes_r, bytes_m,
-                "{name_r}: 1×2/T4 и 2×1/T4 обязаны совпадать побитово"
-            );
-        }
-    }
     // Запуск (один тест — один процесс; таймаут снаружи):
     //   cargo test -p pockettts-gui-rust --release --lib \
     //     real_batch_cpu_pool_g66 -- --exact --ignored --nocapture --test-threads=1
 
     /// Настройки CPU-пула на корпусе P2B.3 (main12) с конфигурацией P/W/F/T.
     fn cpu_pool_settings(out_dir: &Path, cfg: crate::settings::ParallelSettings) -> GuiSettings {
+        let mut cfg = cfg;
+        cfg.clamp();
         let mut s = p2b3_settings(out_dir, None);
-        s.device = DeviceChoice::Cpu;
-        s.parallel_cpu = cfg.clamped_for_device(DeviceChoice::Cpu);
+        s.parallel_cpu = cfg;
         s.clamped();
         s
     }
@@ -4163,8 +3984,7 @@ mod tests {
     /// Старый файл заменяется только после успешного синтеза; при отмене
     /// остаётся побайтово неизменным, `.partial` — для диагностики.
     /// Запуск: `cargo test -p pockettts-gui-rust --release --lib
-    /// real_overwrite_wav -- --ignored --nocapture` (для CUDA:
-    /// SHTORM_GUI_TEST_DEVICE=cuda).
+    /// real_overwrite_wav -- --ignored --nocapture`.
     #[test]
     #[ignore = "реальный синтез: модели + ORT DLL"]
     fn real_overwrite_wav() {
@@ -4438,7 +4258,6 @@ mod tests {
         std::fs::write(out.join("a.wav"), b"old-a").unwrap(); // существующий
 
         let mut s = real_settings(OutputFormatChoice::Wav, &out);
-        s.device = DeviceChoice::Cpu;
         s.workers = Some(2);
         s.overwrite_existing = true;
         s.clamped();
@@ -4512,14 +4331,8 @@ mod tests {
         assert!(res.final_path.expect("итог создан").is_file());
         assert!(res.rtf.expect("RTF посчитан") > 0.0);
 
-        // 2) MP3 (CPU) / Opus (CUDA)
-        let is_cuda = test_device() == DeviceChoice::Cuda;
-        let fmt = if is_cuda {
-            OutputFormatChoice::Opus
-        } else {
-            OutputFormatChoice::Mp3
-        };
-        let res = run_real("g2_enc", fmt);
+        // 2) MP3
+        let res = run_real("g2_enc", OutputFormatChoice::Mp3);
         assert_eq!(res.status, JobStatus::Completed, "{}", res.summary);
         assert!(res.final_path.expect("итог").is_file());
 
@@ -4562,90 +4375,88 @@ mod tests {
         assert_eq!(res.status, JobStatus::Completed, "{}", res.summary);
         assert!(out.is_file(), "итог создан повторным запуском");
 
-        // 5) побитовый паритет GUI == CLI (только CPU: отдельный CLI-процесс)
-        if !is_cuda {
-            let d = tmpdir("g2_parity");
-            let s = real_settings(OutputFormatChoice::Wav, &d);
-            let out = derive_out_path(&s);
-            let res = execute_job(
-                &JobConfig {
-                    settings: s.clone(),
-                    text: REAL_TEXT.into(),
-                    out_path: out.clone(),
-                },
-                &Arc::new(AtomicBool::new(false)),
-                &|_| {},
-            );
-            assert_eq!(res.status, JobStatus::Completed, "{}", res.summary);
+        // 5) побитовый паритет GUI == CLI (отдельный CLI-процесс)
+        let d = tmpdir("g2_parity");
+        let s = real_settings(OutputFormatChoice::Wav, &d);
+        let out = derive_out_path(&s);
+        let res = execute_job(
+            &JobConfig {
+                settings: s.clone(),
+                text: REAL_TEXT.into(),
+                out_path: out.clone(),
+            },
+            &Arc::new(AtomicBool::new(false)),
+            &|_| {},
+        );
+        assert_eq!(res.status, JobStatus::Completed, "{}", res.summary);
 
-            let cli = crate::job::find_project_root()
-                .and_then(|r| {
-                    let p = r.join("target").join("release").join("synthesize.exe");
-                    p.is_file().then_some(p)
-                })
-                .expect("target/release/synthesize.exe (cargo build --release --bin synthesize)");
-            let cli_out = d.join("cli_book.wav");
-            let text_file = d.join("parity_text.txt");
-            std::fs::write(&text_file, REAL_TEXT).unwrap();
-            let (dll, _) = resolve_ort_dylib(&s).expect("dll");
-            let model = resolve_model_dir(&s).unwrap().display().to_string();
-            let st = std::process::Command::new(&cli)
-                .args([
-                    "--model-dir",
-                    &model,
-                    "--voice",
-                    &s.voice_wav,
-                    "--text-file",
-                    &text_file.display().to_string(),
-                    "--out",
-                    &cli_out.display().to_string(),
-                    "--format",
-                    "wav",
-                    "--device",
-                    "cpu",
-                    "--threads",
-                    "4",
-                    "--workers",
-                    "2",
-                    "--temperature",
-                    "0.3",
-                    "--decode-steps",
-                    "1",
-                    "--eos-threshold",
-                    "-4.0",
-                    "--eos-tail-short",
-                    "5",
-                    "--eos-tail-long",
-                    "3",
-                    "--seed",
-                    "42",
-                    "--brightness-db",
-                    "8.0",
-                    "--pause-scale",
-                    "1.0",
-                    "--paragraph-pause-s",
-                    "0.9",
-                    "--max-tokens",
-                    "40",
-                ])
-                .env("ORT_DYLIB_PATH", &dll)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .expect("запуск CLI");
-            assert!(st.success(), "CLI завершился ошибкой: {st:?}");
-            let gui_bytes = std::fs::read(&out).unwrap();
-            let cli_bytes = std::fs::read(&cli_out).unwrap();
-            assert_eq!(
-                gui_bytes, cli_bytes,
-                "GUI и CLI WAV обязаны совпадать побитово при одинаковых настройках"
-            );
-            eprintln!(
-                "PARITY OK: {} байт, GUI == CLI ({})",
-                gui_bytes.len(),
-                out.display()
-            );
-        }
+        let cli = crate::job::find_project_root()
+            .and_then(|r| {
+                let p = r.join("target").join("release").join("synthesize.exe");
+                p.is_file().then_some(p)
+            })
+            .expect("target/release/synthesize.exe (cargo build --release --bin synthesize)");
+        let cli_out = d.join("cli_book.wav");
+        let text_file = d.join("parity_text.txt");
+        std::fs::write(&text_file, REAL_TEXT).unwrap();
+        let (dll, _) = resolve_ort_dylib(&s).expect("dll");
+        let model = resolve_model_dir(&s).unwrap().display().to_string();
+        let st = std::process::Command::new(&cli)
+            .args([
+                "--model-dir",
+                &model,
+                "--voice",
+                &s.voice_wav,
+                "--text-file",
+                &text_file.display().to_string(),
+                "--out",
+                &cli_out.display().to_string(),
+                "--format",
+                "wav",
+                "--device",
+                "cpu",
+                "--threads",
+                "4",
+                "--workers",
+                "2",
+                "--temperature",
+                "0.3",
+                "--decode-steps",
+                "1",
+                "--eos-threshold",
+                "-4.0",
+                "--eos-tail-short",
+                "5",
+                "--eos-tail-long",
+                "3",
+                "--seed",
+                "42",
+                "--brightness-db",
+                "8.0",
+                "--pause-scale",
+                "1.0",
+                "--paragraph-pause-s",
+                "0.9",
+                "--max-tokens",
+                "40",
+            ])
+            .env("ORT_DYLIB_PATH", &dll)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("запуск CLI");
+        assert!(st.success(), "CLI завершился ошибкой: {st:?}");
+        let gui_bytes = std::fs::read(&out).unwrap();
+        let cli_bytes = std::fs::read(&cli_out).unwrap();
+        assert_eq!(
+            gui_bytes, cli_bytes,
+            "GUI и CLI WAV обязаны совпадать побитово при одинаковых настройках"
+        );
+        eprintln!(
+            "PARITY OK: {} байт, GUI == CLI ({})",
+            gui_bytes.len(),
+            out.display()
+        );
     }
 
     /// G4.1: побитовый WAV-паритет GUI == CLI для НЕстандартных EOS-настроек
@@ -4854,40 +4665,30 @@ mod tests {
                 max_chunks: 2
             }
         );
-        // CUDA без fake — nvidia-smi недоступен в тестах → однопроцессный пул
-        // (мультипроцесс CUDA проверен отдельно в topology_cuda_fake_multiprocess)
+        // мультипроцесс проверен отдельно в topology_multiprocess_by_config
     }
 
-    /// Fake-режим пропускает VRAM-префлайт: мультипроцесс CUDA выбирается.
+    /// Конфигурация с P>1 выбирает мультипроцессную топологию (без
+    /// проверок ресурсов — их больше нет в решении топологии).
     #[test]
-    fn topology_cuda_fake_multiprocess() {
-        std::env::set_var("SHTORM_G62_FAKE", "1");
-        let cuda = GuiSettings {
-            device: DeviceChoice::Cuda,
-            ..Default::default()
-        };
-        let (emit, logs) = emit_collector();
-        let topo = decide_topology(&cuda, &ps(2, 2, 4, 4), 6, true, &emit);
-        std::env::remove_var("SHTORM_G62_FAKE");
-        assert!(logs
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|l| l.contains("VRAM-префлайт пропущен")));
+    fn topology_multiprocess_by_config() {
+        let s = GuiSettings::default();
+        let (emit, _logs) = emit_collector();
+        let topo = decide_topology(&s, &ps(2, 2, 4, 4), 6, true, &emit);
         assert_eq!(
             topo,
             BatchTopology::MultiProcess {
                 children: 2,
                 workers_per_child: 2,
-                max_chunks: 4
+                max_chunks: 4,
             }
         );
     }
 
-    // ===== G6.1: реальный пакетный CUDA на постоянном пуле =====
+    // ===== G6.1: реальный пакет на постоянном пуле =====
     // Запуск (по одному на процесс; ORT грузится один раз):
-    //   SHTORM_GUI_TEST_DEVICE=cuda cargo test -p pockettts-gui-rust --release --lib \
-    //     real_batch_cuda_pool -- --ignored --nocapture --test-threads=1
+    //   cargo test -p pockettts-gui-rust --release --lib \
+    //     real_batch_cpu_pool_g66 -- --ignored --nocapture --test-threads=1
 
     /// Параметры эталона P2B.3: slow FP32, TF32=0, I/O binding on (дефолт),
     /// temp 0.3, steps 1, seed 42, EOS -4/5/3, anti-repeat, brightness 8 дБ,
@@ -4897,7 +4698,7 @@ mod tests {
     const P2B_SOURCE: &str =
         r"C:\Users\<user>\Documents\Гарри Поттер отрывок 2_accented_processed_normalized.txt";
     /// Набор из P2B.3 (12 файлов, 77 чанков на весь текст).
-    const P2B_PARTS_DIR: &str = r"out\cuda_p2b3\main12_bal_20261110-122635";
+    const P2B_PARTS_DIR: &str = r"out\cuda_p2b3\main12_bal_20261110-122635"; // историческое имя набора
 
     /// Каталог частей P2B.3: 12 файлов, конкатенация побайтово = исходник.
     fn p2b3_parts() -> Vec<PathBuf> {
@@ -4938,1151 +4739,5 @@ mod tests {
             "конкатенация частей обязана быть побайтово равна исходнику"
         );
         parts
-    }
-
-    /// Настройки эталона P2B.3 для пакетного прогона (CUDA, seed 42).
-    fn p2b3_settings(out_dir: &Path, workers: Option<u32>) -> GuiSettings {
-        let mut s = real_settings(OutputFormatChoice::Wav, out_dir);
-        s.device = DeviceChoice::Cuda;
-        s.voice_wav = P2B_VOICE.into();
-        s.max_tokens = 50;
-        s.seed = 42;
-        s.workers = workers;
-        s.clamped();
-        s
-    }
-
-    fn ffmpeg_process_count() -> u32 {
-        let out = std::process::Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq ffmpeg.exe", "/FO", "CSV", "/NH"])
-            .output()
-            .expect("tasklist");
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| l.to_ascii_lowercase().starts_with("\"ffmpeg.exe"))
-            .count() as u32
-    }
-
-    /// G6.1: главный тест — пакет 12 файлов на постоянном пуле 2 воркеров:
-    /// Pocket загружен ровно 2 раза за весь пакет, каждый WAV побитово равен
-    /// результату последовательного пути (модель на файл, те же настройки).
-    /// Покрывает: независимость от того, какой Pocket получил файл,
-    /// влияние повторного использования Pocket, 77 чанков без потерь/дублей.
-    #[test]
-    #[ignore = "реальный пакетный синтез CUDA: модели + ORT GPU DLL (2 прогона 12 файлов)"]
-    fn real_batch_cuda_pool() {
-        let parts = p2b3_parts();
-        let expected_files: usize = std::env::var("SHTORM_G61_PARTS_FILES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(12);
-        let ffmpeg0 = ffmpeg_process_count();
-        let vram0 = app_core::diagnostics::gpu_total_used_mb();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-
-        // 1) эталон: прежний последовательный путь (модель на КАЖДЫЙ файл)
-        std::env::set_var("SHTORM_GUI_BATCH_POOL", "0");
-        let d_ref = tmpdir("g61_pool_ref");
-        let mut s_ref = p2b3_settings(&d_ref, Some(1));
-        s_ref.out_dir = d_ref.join("out").display().to_string();
-        s_ref.clamped();
-        let ref_res = execute_batch(&s_ref, &src_dir, &cancel, &emit);
-        eprintln!("[g61_ref] {} | {}", ref_res.status.label(), ref_res.summary);
-        assert_eq!(ref_res.status, JobStatus::Completed, "{}", ref_res.summary);
-        let ref_rep = ref_res.batch.expect("отчёт");
-        assert_eq!(ref_rep.completed(), expected_files);
-        assert!(
-            ref_rep.pool_loads.is_none(),
-            "последовательный путь без пула"
-        );
-
-        // 2) новый путь: постоянный пул, авто 2 воркера
-        std::env::remove_var("SHTORM_GUI_BATCH_POOL");
-        let d_pool = tmpdir("g61_pool_new");
-        let mut s_pool = p2b3_settings(&d_pool, None);
-        s_pool.out_dir = d_pool.join("out").display().to_string();
-        s_pool.clamped();
-        let cancel2 = Arc::new(AtomicBool::new(false));
-        let logs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let emit2: Arc<dyn Fn(JobEvent) + Send + Sync> = {
-            let logs = Arc::clone(&logs);
-            Arc::new(move |ev| {
-                if let JobEvent::Log(line) = ev {
-                    logs.lock().unwrap().push(line);
-                }
-            })
-        };
-        let pool_res = execute_batch(&s_pool, &src_dir, &cancel2, &emit2);
-        eprintln!(
-            "[g61_pool] {} | {}",
-            pool_res.status.label(),
-            pool_res.summary
-        );
-        assert_eq!(
-            pool_res.status,
-            JobStatus::Completed,
-            "{}",
-            pool_res.summary
-        );
-        let pool_rep = pool_res.batch.expect("отчёт");
-        assert_eq!(pool_rep.completed(), expected_files);
-        // ГЛАВНЫЙ КРИТЕРИЙ: Pocket загружен ровно 2 раза на весь пакет
-        assert_eq!(pool_rep.pool_loads, Some(2), "{}", pool_rep.summary());
-        assert_eq!(pool_rep.pool_workers, Some(2));
-        let logs = logs.lock().unwrap().join("\n");
-        assert!(
-            logs.contains("Pocket загружен 2 раз"),
-            "журнал пула: {logs}"
-        );
-
-        // 3) побитовый паритет всех 12 WAV: пул == последовательный путь
-        for f in &pool_rep.files {
-            let out_pool = f.final_path.as_ref().expect("итог пула");
-            let out_ref = d_ref.join("out").join(f.relative.with_extension("wav"));
-            let a = std::fs::read(out_pool).expect("WAV пула");
-            let b = std::fs::read(&out_ref)
-                .unwrap_or_else(|e| panic!("WAV эталона {}: {e}", out_ref.display()));
-            assert_eq!(
-                a,
-                b,
-                "{}: WAV пула обязан быть побитово равен эталону",
-                f.relative.display()
-            );
-            assert!(a.starts_with(b"RIFF"));
-        }
-
-        // 4) все чанки на месте (77 на весь текст любого набора P2B.3)
-        let chunks: usize = pool_rep.files.iter().map(|f| f.chunks_total).sum();
-        assert_eq!(chunks, 77, "сумма чанков набора");
-        assert!(pool_rep
-            .files
-            .iter()
-            .all(|f| f.chunks_done == f.chunks_total));
-
-        // 5) без осиротевших ffmpeg; VRAM вернулась к базе (без утечки)
-        assert_eq!(ffmpeg_process_count(), ffmpeg0, "сиротских ffmpeg нет");
-        let vram1 = app_core::diagnostics::gpu_total_used_mb();
-        if let (Some(v0), Some(v1)) = (vram0, vram1) {
-            assert!(
-                v1 < v0 + 2500.0,
-                "VRAM после пакета {v1:.0} МБ против базы {v0:.0} МБ — похоже на утечку"
-            );
-            eprintln!("[g61_vram] база {v0:.0} МБ → после пакета {v1:.0} МБ");
-        }
-    }
-
-    /// G6.1.1 (§7 приёмки): часть WAV уже существует (overwrite=false) —
-    /// preflight пропускает их ДО загрузки Pocket (FileDone Skipped раньше
-    /// BatchWorkersReady), остальные синтезируются пулом; счётчики событий
-    /// (модель apply_event) полностью совпадают с итоговым BatchReport.
-    #[test]
-    #[ignore = "реальный пакетный синтез CUDA: модели + ORT GPU DLL (2 прогона)"]
-    fn real_batch_cuda_pool_partial_skip_events() {
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let d = tmpdir("g611_partial_skip");
-        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-
-        // прогон 1: полный пакет на пуле — все 12 готовы (готовые WAV для копии)
-        let out1 = d.join("out1");
-        let mut s = p2b3_settings(&d, None);
-        s.out_dir = out1.display().to_string();
-        s.clamped();
-        let r1 = execute_batch(&s, &src_dir, &Arc::new(AtomicBool::new(false)), &emit);
-        assert_eq!(r1.status, JobStatus::Completed, "{}", r1.summary);
-        assert_eq!(r1.batch.as_ref().unwrap().pool_loads, Some(2));
-
-        // прогон 2: НОВЫЙ каталог результата с ПОЛОВИНОЙ готовых WAV
-        // (копирование — только создание новых файлов, ничего не удаляем)
-        let out2 = d.join("out2");
-        std::fs::create_dir_all(&out2).unwrap();
-        let mut preexisting = 0usize;
-        for (i, p) in parts.iter().enumerate() {
-            if i % 2 == 0 {
-                let name = p.with_extension("wav").file_name().unwrap().to_os_string();
-                std::fs::copy(out1.join(&name), out2.join(&name)).unwrap();
-                preexisting += 1;
-            }
-        }
-        let events: Arc<std::sync::Mutex<Vec<JobEvent>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-        let emit2: Arc<dyn Fn(JobEvent) + Send + Sync> = {
-            let events = Arc::clone(&events);
-            Arc::new(move |ev| events.lock().unwrap().push(ev))
-        };
-        let mut s2 = s.clone();
-        s2.out_dir = out2.display().to_string();
-        s2.clamped();
-        let r2 = execute_batch(&s2, &src_dir, &Arc::new(AtomicBool::new(false)), &emit2);
-        eprintln!("[g611_partial] {} | {}", r2.status.label(), r2.summary);
-        assert_eq!(r2.status, JobStatus::Completed, "{}", r2.summary);
-        let rep = r2.batch.expect("отчёт");
-        let expect_synth = parts.len() - preexisting;
-        assert_eq!(rep.skipped(), preexisting, "{}", rep.summary());
-        assert_eq!(rep.completed(), expect_synth, "{}", rep.summary());
-        assert_eq!(rep.pool_loads, Some(2), "пул работает на уцелевших файлах");
-        // копии не тронуты, новые файлы есть
-        for (i, p) in parts.iter().enumerate() {
-            let name = p.with_extension("wav").file_name().unwrap().to_os_string();
-            let f2 = out2.join(&name);
-            assert!(f2.is_file(), "итог {} существует", f2.display());
-            if i % 2 == 0 {
-                assert_eq!(
-                    std::fs::read(&f2).unwrap(),
-                    std::fs::read(out1.join(&name)).unwrap(),
-                    "существующий результат побайтово цел (копия из прогона 1)"
-                );
-            }
-        }
-
-        // --- порядок событий: ранние Skipped ДО загрузки Pocket ---
-        let events = events.lock().unwrap().clone();
-        let pos_started = events
-            .iter()
-            .position(|e| matches!(e, JobEvent::BatchStarted { .. }))
-            .expect("BatchStarted");
-        let pos_ready = events
-            .iter()
-            .position(|e| matches!(e, JobEvent::BatchWorkersReady { .. }))
-            .expect("BatchWorkersReady после загрузки пула");
-        assert!(pos_started < pos_ready, "{events:?}");
-        // «визуальный» счётчик по событиям (та же редукция, что apply_event)
-        let mut finished = 0usize;
-        let mut completed = 0usize;
-        let mut skipped = 0usize;
-        let mut failed = 0usize;
-        let mut early_skip_after_ready = 0usize;
-        for (pos, ev) in events.iter().enumerate() {
-            if let JobEvent::FileDone { report, .. } = ev {
-                match report.status {
-                    FileStatus::Completed => completed += 1,
-                    FileStatus::Failed => failed += 1,
-                    FileStatus::Skipped => {
-                        skipped += 1;
-                        if pos > pos_ready
-                            && report
-                                .reason
-                                .as_deref()
-                                .is_some_and(|r| r.contains("существует"))
-                        {
-                            early_skip_after_ready += 1;
-                        }
-                    }
-                    FileStatus::Cancelled => {}
-                }
-                finished += 1;
-            }
-        }
-        assert_eq!(
-            early_skip_after_ready, 0,
-            "Skipped-«результат существует» решаются ДО загрузки воркеров"
-        );
-        // все предсуществующие пропуски пришли до BatchWorkersReady
-        let skips_before_ready = events
-            .iter()
-            .take(pos_ready)
-            .filter(|e| {
-                matches!(
-                    e,
-                    JobEvent::FileDone { report, .. }
-                        if report.status == FileStatus::Skipped
-                )
-            })
-            .count();
-        assert_eq!(skips_before_ready, preexisting, "{events:?}");
-        if let JobEvent::BatchWorkersReady { workers } = &events[pos_ready] {
-            assert_eq!(*workers, 2);
-        }
-        // счётчики событий == счётчикам отчёта (критерий G6.1.1)
-        assert_eq!(finished, rep.total(), "finished == total отчёта");
-        assert_eq!(completed, rep.completed());
-        assert_eq!(skipped, rep.skipped());
-        assert_eq!(failed, rep.failed());
-        // FileStarted только для синтезированных
-        let started = events
-            .iter()
-            .filter(|e| matches!(e, JobEvent::FileStarted { .. }))
-            .count();
-        assert_eq!(started, expect_synth);
-        eprintln!(
-            "[g611_partial] события: finished={finished} completed={completed} skipped={skipped} \
-             (ранних до пула: {skips_before_ready}) failed={failed}; отчёт согласован"
-        );
-    }
-
-    /// G6.1: отмена в середине пакета: новые файлы не назначаются, готовые
-    /// ДО отмены файлы целы, повторный запуск доделывает остальные.
-    #[test]
-    #[ignore = "реальный пакетный синтез CUDA: модели + ORT GPU DLL"]
-    fn real_batch_cuda_pool_cancel() {
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let d = tmpdir("g61_pool_cancel");
-        let mut s = p2b3_settings(&d, None);
-        s.out_dir = d.join("out").display().to_string();
-        s.clamped();
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_e = Arc::clone(&cancel);
-        let done_files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let done_e = Arc::clone(&done_files);
-        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(move |ev| {
-            if let JobEvent::FileDone { .. } = ev {
-                // «Стоп» после первого готового файла
-                if done_e.fetch_add(1, Ordering::SeqCst) == 0 {
-                    cancel_e.store(true, Ordering::SeqCst);
-                }
-            }
-        });
-        let res = execute_batch(&s, &src_dir, &cancel, &emit);
-        eprintln!("[g61_cancel] {} | {}", res.status.label(), res.summary);
-        assert_eq!(res.status, JobStatus::Cancelled, "{}", res.summary);
-        let rep = res.batch.expect("отчёт");
-        assert!(rep.completed() >= 1, "готовое до отмены не теряется");
-        assert!(rep.skipped() >= 1, "назначение новых файлов остановлено");
-        let completed = rep
-            .files
-            .iter()
-            .filter(|f| f.status == FileStatus::Completed)
-            .count();
-        for f in rep
-            .files
-            .iter()
-            .filter(|f| f.status == FileStatus::Completed)
-        {
-            let p = f.final_path.as_ref().expect("итог готового файла");
-            assert!(p.is_file(), "{} цел после отмены", p.display());
-        }
-        // повторный запуск без отмены доделывает остальные
-        let emit2: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-        let res2 = execute_batch(&s, &src_dir, &Arc::new(AtomicBool::new(false)), &emit2);
-        eprintln!("[g61_retry] {} | {}", res2.status.label(), res2.summary);
-        assert_eq!(res2.status, JobStatus::Completed, "{}", res2.summary);
-        let rep2 = res2.batch.expect("отчёт");
-        assert_eq!(rep2.completed(), 12 - completed, "{}", rep2.summary());
-        assert_eq!(rep2.skipped(), completed, "готовые ранее — пропущены");
-        assert_eq!(ffmpeg_process_count(), 0, "сиротских ffmpeg нет");
-    }
-
-    /// G6.1: перезапись в пакете — overwrite=false: существующие результаты
-    /// пропускаются побайтово неизменными; overwrite=true: безопасная замена
-    /// («файл обновлён») только после успешного синтеза.
-    #[test]
-    #[ignore = "реальный пакетный синтез CUDA: модели + ORT GPU DLL"]
-    fn real_batch_cuda_pool_overwrite() {
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let d = tmpdir("g61_pool_ow");
-        let out = d.join("out");
-        let mut s = p2b3_settings(&d, None);
-        s.out_dir = out.display().to_string();
-        s.clamped();
-        let no_cancel = || Arc::new(AtomicBool::new(false));
-        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-
-        // 1) первый прогон — всё создаётся
-        let r1 = execute_batch(&s, &src_dir, &no_cancel(), &emit);
-        assert_eq!(r1.status, JobStatus::Completed, "{}", r1.summary);
-        let before: Vec<Vec<u8>> = parts
-            .iter()
-            .map(|p| {
-                let name = p.file_name().unwrap();
-                std::fs::read(out.join(name).with_extension("wav")).unwrap()
-            })
-            .collect();
-
-        // 2) повтор с overwrite=false: всё пропущено, байты нетронуты
-        let r2 = execute_batch(&s, &src_dir, &no_cancel(), &emit);
-        assert_eq!(r2.status, JobStatus::NoWork, "{}", r2.summary);
-        for (i, p) in parts.iter().enumerate() {
-            let name = p.file_name().unwrap();
-            assert_eq!(
-                std::fs::read(out.join(name).with_extension("wav")).unwrap(),
-                before[i],
-                "старые байты целы при выключенной перезаписи"
-            );
-        }
-
-        // 3) повтор с overwrite=true: обновление после успешного синтеза
-        let mut s3 = s.clone();
-        s3.overwrite_existing = true;
-        let r3 = execute_batch(&s3, &src_dir, &no_cancel(), &emit);
-        assert_eq!(r3.status, JobStatus::Completed, "{}", r3.summary);
-        let rep3 = r3.batch.expect("отчёт");
-        assert_eq!(rep3.completed(), 12);
-        assert!(rep3
-            .files
-            .iter()
-            .all(|f| f.reason.as_deref().is_some_and(|r| r.contains("обновлён"))));
-        // после замены не осталось .partial
-        assert!(!std::fs::read_dir(&out)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .any(|e| e.file_name().to_string_lossy().contains(".partial")));
-        assert_eq!(ffmpeg_process_count(), 0, "сиротских ffmpeg нет");
-    }
-
-    /// G6.1: MP3/Opus в пакете на пуле — корректные контейнеры, без сирот.
-    #[test]
-    #[ignore = "реальный пакетный синтез CUDA: модели + ORT GPU DLL + ffmpeg"]
-    fn real_batch_cuda_pool_mp3_opus() {
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let ffmpeg0 = ffmpeg_process_count();
-        for (fmt, magic) in [
-            (OutputFormatChoice::Mp3, &b"ID3"[..]),
-            (OutputFormatChoice::Opus, &b"OggS"[..]),
-        ] {
-            let d = tmpdir(&format!("g61_pool_{fmt:?}"));
-            let mut s = p2b3_settings(&d, None);
-            s.out_dir = d.join("out").display().to_string();
-            s.format = fmt;
-            s.clamped();
-            let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-            let res = execute_batch(&s, &src_dir, &Arc::new(AtomicBool::new(false)), &emit);
-            eprintln!("[g61_{fmt:?}] {} | {}", res.status.label(), res.summary);
-            assert_eq!(res.status, JobStatus::Completed, "{}", res.summary);
-            let rep = res.batch.expect("отчёт");
-            assert_eq!(rep.completed(), 12);
-            for f in &rep.files {
-                let p = f.final_path.as_ref().expect("итог");
-                let bytes = std::fs::read(p).unwrap();
-                assert!(
-                    bytes.starts_with(magic),
-                    "контейнер {}: {}",
-                    fmt.label(),
-                    p.display()
-                );
-            }
-        }
-        assert_eq!(ffmpeg_process_count(), ffmpeg0, "сиротских ffmpeg нет");
-    }
-
-    // ===== G6.2: реальный гибридный пакет 2×2 (2 процесса × 2 воркера) =====
-
-    /// Настройки гибрида: эталон P2B.3 + осознанный режим «Максимальная
-    /// скорость». threads — по умолчанию 4 (серия t4 P2B.3).
-    fn hybrid_settings(out_dir: &Path, threads: u32) -> GuiSettings {
-        let mut s = p2b3_settings(out_dir, None);
-        s.parallel_cuda = crate::settings::ParallelSettings {
-            profile: crate::settings::ParallelProfile::Productive,
-            processes: 2,
-            workers_per_process: 2,
-            max_concurrent_chunks: 4,
-            ort_threads: threads,
-        };
-        s.clamped();
-        s
-    }
-
-    /// G6.2: главный тест — пакет на гибриде 2×2: четырежды загруженный
-    /// Pocket, два процесса, все WAV ПОБИТОВО равны экономичному пулу 1×2
-    /// (который в G6.1 сверен с пофайловым путём), 77/77 чанков, VRAM
-    /// возвращается к базе, ffmpeg не осиротел.
-    #[test]
-    #[ignore = "реальный гибридный синтез CUDA: модели + ORT GPU DLL (~100 с)"]
-    fn real_batch_cuda_hybrid() {
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let ffmpeg0 = ffmpeg_process_count();
-        let vram0 = app_core::diagnostics::gpu_total_used_mb();
-        let no_cancel = || Arc::new(AtomicBool::new(false));
-        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-
-        // 1) эталон: экономичный постоянный пул 1×2 (проверен G6.1 побитово)
-        let d_ref = tmpdir("g62_ref12");
-        let mut s_ref = p2b3_settings(&d_ref, None);
-        s_ref.out_dir = d_ref.join("out").display().to_string();
-        s_ref.clamped();
-        let ref_res = execute_batch(&s_ref, &src_dir, &no_cancel(), &emit);
-        eprintln!("[g62_ref] {} | {}", ref_res.status.label(), ref_res.summary);
-        assert_eq!(ref_res.status, JobStatus::Completed, "{}", ref_res.summary);
-        let ref_rep = ref_res.batch.expect("отчёт эталона");
-        assert_eq!(ref_rep.pool_loads, Some(2));
-
-        // 2) гибрид 2×2
-        let d = tmpdir("g62_hybrid");
-        let mut s = hybrid_settings(&d, 4);
-        s.out_dir = d.join("out").display().to_string();
-        s.clamped();
-        let logs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let emit2: Arc<dyn Fn(JobEvent) + Send + Sync> = {
-            let logs = Arc::clone(&logs);
-            Arc::new(move |ev| {
-                if let JobEvent::Log(line) = ev {
-                    logs.lock().unwrap().push(line);
-                }
-            })
-        };
-        let res = execute_batch(&s, &src_dir, &no_cancel(), &emit2);
-        eprintln!("[g62_hybrid] {} | {}", res.status.label(), res.summary);
-        let logs = logs.lock().unwrap().join("\n");
-        if !logs.contains("VPAM-PREFLIGHT-SENTINEL") && !logs.contains("VRAM-префлайт 2×2")
-        {
-            // префлайт не прошёл — экономичный откат; тест бесполезен
-            panic!("2×2 не запущен (VRAM-префлайт/фолбэк): {logs}");
-        }
-        assert_eq!(res.status, JobStatus::Completed, "{}", res.summary);
-        let rep = res.batch.expect("отчёт гибрида");
-        // ГЛАВНЫЙ КРИТЕРИЙ: 4 Pocket в 2 процессах
-        assert_eq!(rep.pool_loads, Some(4), "{}", rep.summary());
-        assert_eq!(rep.pool_processes, Some(2), "{}", rep.summary());
-        assert_eq!(rep.pool_workers, Some(4), "{}", rep.summary());
-        assert_eq!(rep.completed(), parts.len());
-        // 3) побитовый паритет всех WAV гибрид == экономичный пул
-        for f in &rep.files {
-            let out_h = f.final_path.as_ref().expect("итог гибрида");
-            let out_ref = d_ref.join("out").join(f.relative.with_extension("wav"));
-            let a = std::fs::read(out_h).expect("WAV гибрида");
-            let b = std::fs::read(&out_ref).expect("WAV эталона");
-            assert_eq!(
-                a,
-                b,
-                "{}: WAV гибрида обязан быть побитово равен пулу 1×2",
-                f.relative.display()
-            );
-            assert!(a.starts_with(b"RIFF"));
-        }
-        // 4) чанки: 77 на main12 (или весь набор ctrl6)
-        let chunks: usize = rep.files.iter().map(|f| f.chunks_total).sum();
-        assert_eq!(chunks, 77, "сумма чанков набора");
-        assert!(rep.files.iter().all(|f| f.chunks_done == f.chunks_total));
-        // 5) без осиротевших ffmpeg/процессов; VRAM вернулась к базе
-        assert_eq!(ffmpeg_process_count(), ffmpeg0, "сиротских ffmpeg нет");
-        let vram1 = app_core::diagnostics::gpu_total_used_mb();
-        if let (Some(v0), Some(v1)) = (vram0, vram1) {
-            assert!(
-                v1 < v0 + 2500.0,
-                "VRAM после гибрида {v1:.0} МБ против базы {v0:.0} МБ — утечка"
-            );
-            eprintln!("[g62_vram] база {v0:.0} МБ → после гибрида {v1:.0} МБ");
-        }
-    }
-
-    /// G6.2: отмена гибрида в середине пакета: новые файлы не назначаются,
-    /// готовое до отмены цело, повторный запуск доделывает остальное.
-    #[test]
-    #[ignore = "реальный гибридный синтез CUDA (~120 с, два прогона)"]
-    fn real_batch_cuda_hybrid_cancel() {
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let d = tmpdir("g62_hybrid_cancel");
-        let out = d.join("out");
-        let mut s = hybrid_settings(&d, 4);
-        s.out_dir = out.display().to_string();
-        s.clamped();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_c = Arc::clone(&cancel);
-        // отмена после ПЕРВОГО готового файла (пакет уже идёт)
-        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(move |ev| {
-            if let JobEvent::FileDone { report, .. } = &ev {
-                if report.status == crate::batch::FileStatus::Completed {
-                    cancel_c.store(true, Ordering::SeqCst);
-                }
-            }
-        });
-        let r1 = execute_batch(&s, &src_dir, &cancel, &emit);
-        eprintln!("[g62_cancel] {} | {}", r1.status.label(), r1.summary);
-        assert_eq!(r1.status, JobStatus::Cancelled, "{}", r1.summary);
-        let rep1 = r1.batch.expect("отчёт отмены");
-        let completed1 = rep1.completed();
-        assert!(completed1 >= 1, "готовое до отмены сохранено");
-        assert!(rep1.is_cancelled());
-        // каждый файл имеет терминальный результат
-        assert_eq!(
-            rep1.completed()
-                + rep1.failed()
-                + rep1.skipped()
-                + rep1.count(crate::batch::FileStatus::Cancelled),
-            parts.len()
-        );
-        // опубликованные до отмены WAV целы (RIFF)
-        for f in &rep1.files {
-            if let Some(p) = &f.final_path {
-                assert!(std::fs::read(p).unwrap().starts_with(b"RIFF"));
-            }
-        }
-        // повтор: готовое пропускается, остальное доделывается
-        let noop: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-        let r2 = execute_batch(&s, &src_dir, &Arc::new(AtomicBool::new(false)), &noop);
-        eprintln!("[g62_cancel_rerun] {} | {}", r2.status.label(), r2.summary);
-        assert_eq!(r2.status, JobStatus::Completed, "{}", r2.summary);
-        let rep2 = r2.batch.expect("отчёт повтора");
-        assert_eq!(rep2.completed(), parts.len() - completed1);
-        assert_eq!(rep2.skipped(), completed1);
-        // политика проекта: .partial отменённых файлов СОХРАНЯЮТСЯ для
-        // диагностики и не удаляются автоматически. G6.7: файлы строго
-        // последовательны — отмена между файлами НЕ создаёт .partial у
-        // незапущенных файлов; требуем непустой черновик только от файлов,
-        // которые реально были в генерации в момент отмены
-        for f in &rep1.files {
-            if let Some(pp) = &f.partial_path {
-                assert!(
-                    pp.exists(),
-                    "черновик отменённого файла сохранён: {}",
-                    pp.display()
-                );
-            }
-        }
-        assert_eq!(ffmpeg_process_count(), 0, "сиротских ffmpeg нет");
-    }
-
-    /// G6.2: перезапись на гибриде — skip без изменений, overwrite=true
-    /// атомарная замена после синтеза, без .partial.
-    #[test]
-    #[ignore = "реальный гибридный синтез CUDA (~120 с, три прогона)"]
-    fn real_batch_cuda_hybrid_overwrite() {
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let d = tmpdir("g62_hybrid_ow");
-        let out = d.join("out");
-        let mut s = hybrid_settings(&d, 4);
-        s.out_dir = out.display().to_string();
-        s.clamped();
-        let no_cancel = || Arc::new(AtomicBool::new(false));
-        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-
-        let r1 = execute_batch(&s, &src_dir, &no_cancel(), &emit);
-        assert_eq!(r1.status, JobStatus::Completed, "{}", r1.summary);
-        let before: Vec<Vec<u8>> = parts
-            .iter()
-            .map(|p| {
-                let name = p.file_name().unwrap();
-                std::fs::read(out.join(name).with_extension("wav")).unwrap()
-            })
-            .collect();
-
-        let r2 = execute_batch(&s, &src_dir, &no_cancel(), &emit);
-        assert_eq!(r2.status, JobStatus::NoWork, "{}", r2.summary);
-        for (i, p) in parts.iter().enumerate() {
-            let name = p.file_name().unwrap();
-            assert_eq!(
-                std::fs::read(out.join(name).with_extension("wav")).unwrap(),
-                before[i],
-                "старые байты целы при выключенной перезаписи"
-            );
-        }
-
-        let mut s3 = s.clone();
-        s3.overwrite_existing = true;
-        s3.clamped();
-        let r3 = execute_batch(&s3, &src_dir, &no_cancel(), &emit);
-        assert_eq!(r3.status, JobStatus::Completed, "{}", r3.summary);
-        let rep3 = r3.batch.expect("отчёт");
-        assert_eq!(rep3.completed(), parts.len());
-        assert!(rep3
-            .files
-            .iter()
-            .all(|f| f.reason.as_deref().is_some_and(|r| r.contains("обновлён"))));
-        assert!(!std::fs::read_dir(&out)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .any(|e| e.file_name().to_string_lossy().contains(".partial")));
-        assert_eq!(ffmpeg_process_count(), 0, "сиротских ffmpeg нет");
-    }
-
-    /// G6.2: MP3/Opus на гибриде — корректные контейнеры, без сирот.
-    #[test]
-    #[ignore = "реальный гибридный синтез CUDA + ffmpeg (~150 с, две серии)"]
-    fn real_batch_cuda_hybrid_mp3_opus() {
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let ffmpeg0 = ffmpeg_process_count();
-        for (fmt, magic) in [
-            (OutputFormatChoice::Mp3, &b"ID3"[..]),
-            (OutputFormatChoice::Opus, &b"OggS"[..]),
-        ] {
-            let d = tmpdir(&format!("g62_hybrid_{fmt:?}"));
-            let mut s = hybrid_settings(&d, 4);
-            s.out_dir = d.join("out").display().to_string();
-            s.format = fmt;
-            s.clamped();
-            let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-            let res = execute_batch(&s, &src_dir, &Arc::new(AtomicBool::new(false)), &emit);
-            eprintln!("[g62_{fmt:?}] {} | {}", res.status.label(), res.summary);
-            if let Some(rep) = res.batch.as_ref() {
-                for line in rep.detail_lines() {
-                    eprintln!("[g62_{fmt:?}] {line}");
-                }
-            }
-            assert_eq!(res.status, JobStatus::Completed, "{}", res.summary);
-            let rep = res.batch.expect("отчёт");
-            assert_eq!(rep.completed(), parts.len(), "{}", rep.summary());
-            assert_eq!(rep.pool_processes, Some(2), "{}", rep.summary());
-            for f in &rep.files {
-                let p = f.final_path.as_ref().expect("итог");
-                assert!(
-                    std::fs::read(p).unwrap().starts_with(magic),
-                    "контейнер {}: {}",
-                    fmt.label(),
-                    p.display()
-                );
-            }
-        }
-        assert_eq!(ffmpeg_process_count(), ffmpeg0, "сиротских ffmpeg нет");
-    }
-
-    /// G6.2: принудительная гибель дочернего PID во время реального пакета:
-    /// его незавершённые файлы получают Failed с диагнозом, выживший процесс
-    /// доделывает очередь, пакет завершается (не висит), процессов не остаётся.
-    #[test]
-    #[ignore = "реальный гибридный синтез CUDA с внедрённым сбоем (~60 с)"]
-    fn real_batch_cuda_hybrid_child_killed() {
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let d = tmpdir("g62_hybrid_kill");
-        let mut s = hybrid_settings(&d, 4);
-        s.out_dir = d.join("out").display().to_string();
-        s.clamped();
-        // гибельный PID получаем из лога диспетчера (процесс 1 подключается
-        // вторым: «процесс 1: подключился (pid N)») и завершаем его на первом
-        // старте файла — пакет уже идёт.
-        let killed = Arc::new(AtomicBool::new(false));
-        let killed_c = Arc::clone(&killed);
-        let pid_cell: Arc<std::sync::Mutex<Option<u32>>> = Arc::new(std::sync::Mutex::new(None));
-        let pid_parse = Arc::clone(&pid_cell);
-        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = {
-            let killed_c = Arc::clone(&killed_c);
-            let pid_parse = Arc::clone(&pid_parse);
-            Arc::new(move |ev| match &ev {
-                JobEvent::Log(line) => {
-                    if let Some(rest) = line.strip_prefix("процесс 1: подключился (pid ")
-                    {
-                        if let Some(pid) =
-                            rest.split(')').next().and_then(|v| v.parse::<u32>().ok())
-                        {
-                            *pid_parse.lock().unwrap() = Some(pid);
-                        }
-                    }
-                }
-                JobEvent::FileStarted { .. } => {
-                    // одноразовое управляемое внедрение сбоя: первый FileStarted
-                    let first = !killed_c.swap(true, Ordering::SeqCst);
-                    let Some(pid) = first.then(|| *pid_parse.lock().unwrap()).flatten() else {
-                        return;
-                    };
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/F"])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
-                }
-                _ => {}
-            })
-        };
-        let logs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let emit2: Arc<dyn Fn(JobEvent) + Send + Sync> = {
-            let logs = Arc::clone(&logs);
-            let inner = Arc::clone(&emit);
-            Arc::new(move |ev| {
-                if let JobEvent::Log(l) = &ev {
-                    logs.lock().unwrap().push(l.clone());
-                }
-                inner(ev);
-            })
-        };
-        let res = execute_batch(&s, &src_dir, &Arc::new(AtomicBool::new(false)), &emit2);
-        eprintln!("[g62_kill] {} | {}", res.status.label(), res.summary);
-        assert!(killed.load(Ordering::SeqCst) && pid_cell.lock().unwrap().is_some());
-        let rep = res.batch.expect("отчёт");
-        assert_eq!(rep.total(), parts.len());
-        // каждый файл терминален; часть — Failed, часть — Completed
-        let completed = rep.completed();
-        let failed = rep.failed();
-        assert!(
-            completed >= 1,
-            "выживший процесс доделал часть: {}",
-            rep.summary()
-        );
-        assert!(
-            failed >= 1,
-            "файлы убитого процесса Failed: {}",
-            rep.summary()
-        );
-        assert_eq!(
-            completed + failed + rep.skipped() + rep.count(crate::batch::FileStatus::Cancelled),
-            parts.len()
-        );
-        let logs = logs.lock().unwrap().join("\n");
-        assert!(
-            logs.contains("дочерний процесс 1"),
-            "диагностика гибели в журнале"
-        );
-        // терминальные Failed обязаны нести диагноз гибели
-        for f in &rep.files {
-            if f.status == crate::batch::FileStatus::Failed {
-                let r = f.reason.as_deref().unwrap_or_default();
-                assert!(
-                    r.contains("процесс") || r.contains("воркер") || r.contains("заверш"),
-                    "диагноз: {r}"
-                );
-            }
-        }
-        // ни один дочерний процесс не остался (tasklist по имени exe не растёт)
-        assert_eq!(ffmpeg_process_count(), 0, "сиротских ffmpeg нет");
-    }
-
-    /// G6.1: замеры производительности пакетного CUDA на наборе main12 —
-    /// прежний пофайловый путь (модель на каждый файл) против постоянного
-    /// пула 1/2 воркера. Прогрев + 3 измеренных повтора на режим; в процессе
-    /// сэмплируются GPU util/VRAM (nvidia-smi, ~0.3 с) и CPU (PowerShell,
-    /// реже). wall — полный прогон пакета (включая загрузки Pocket).
-    #[test]
-    #[ignore = "длительный бенчмарк CUDA (~10 мин): модели + ORT GPU DLL"]
-    fn real_batch_cuda_bench() {
-        fn gpu_sample() -> Option<(u64, u64)> {
-            let out = std::process::Command::new("nvidia-smi")
-                .args([
-                    "--query-gpu=utilization.gpu,memory.used",
-                    "--format=csv,noheader,nounits",
-                ])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let t = String::from_utf8_lossy(&out.stdout);
-            let mut it = t.lines().next()?.trim().split(',');
-            Some((
-                it.next()?.trim().parse().ok()?,
-                it.next()?.trim().parse().ok()?,
-            ))
-        }
-        fn cpu_sample() -> Option<u64> {
-            let out = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter \"Name='_Total'\" -Property PercentProcessorTime).PercentProcessorTime",
-                ])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-        }
-
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let base = tmpdir("g61_bench");
-        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
-        let stop = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(std::sync::Mutex::new((0u64, 0u64, 0u64, 0u64, 0u64)));
-        // (max_vram_mb, sum_util, n_util, sum_cpu, n_cpu)
-        {
-            let stop = Arc::clone(&stop);
-            let stats = Arc::clone(&stats);
-            std::thread::spawn(move || {
-                let mut i = 0u32;
-                while !stop.load(Ordering::Relaxed) {
-                    if let Some((util, used)) = gpu_sample() {
-                        let mut s = stats.lock().unwrap();
-                        s.0 = s.0.max(used);
-                        s.1 += util;
-                        s.2 += 1;
-                    }
-                    if i.is_multiple_of(4) {
-                        if let Some(cpu) = cpu_sample() {
-                            let mut s = stats.lock().unwrap();
-                            s.3 += cpu;
-                            s.4 += 1;
-                        }
-                    }
-                    i += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-            });
-        }
-
-        // (имя, прежний путь?, workers): old1 — модель на каждый файл;
-        // pool1/pool2 — постоянный пул с 1/2 Pocket.
-        let modes: [(&str, bool, Option<u32>); 3] = [
-            ("old1", true, Some(1)),
-            ("pool1", false, Some(1)),
-            ("pool2", false, None),
-        ];
-        for (name, old, workers) in modes {
-            if old {
-                std::env::set_var("SHTORM_GUI_BATCH_POOL", "0");
-            } else {
-                std::env::remove_var("SHTORM_GUI_BATCH_POOL");
-            }
-            for rep in 0..=3u32 {
-                let d = base.join(format!("{name}_r{rep}"));
-                let mut s = p2b3_settings(&d, workers);
-                s.out_dir = d.join("out").display().to_string();
-                s.clamped();
-                {
-                    let mut s = stats.lock().unwrap();
-                    *s = (0, 0, 0, 0, 0);
-                }
-                let t0 = Instant::now();
-                let res = execute_batch(&s, &src_dir, &Arc::new(AtomicBool::new(false)), &emit);
-                let wall = t0.elapsed().as_secs_f32();
-                assert_eq!(
-                    res.status,
-                    JobStatus::Completed,
-                    "{name} r{rep}: {}",
-                    res.summary
-                );
-                // длительность аудио набора — по размерам WAV (PCM16 mono 24 кГц)
-                let audio_s: f64 = std::fs::read_dir(d.join("out"))
-                    .unwrap()
-                    .filter_map(|e| e.ok())
-                    .filter(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .ends_with(".wav")
-                    })
-                    .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
-                    .map(|len| len.saturating_sub(44) as f64 / 48_000.0)
-                    .sum();
-                let (vram_max, util_avg, cpu_avg) = {
-                    let s = stats.lock().unwrap();
-                    (
-                        s.0,
-                        if s.2 > 0 {
-                            s.1 as f64 / s.2 as f64
-                        } else {
-                            0.0
-                        },
-                        if s.4 > 0 {
-                            s.3 as f64 / s.4 as f64
-                        } else {
-                            0.0
-                        },
-                    )
-                };
-                let rep_kind = if rep == 0 { "warmup" } else { "measured" };
-                eprintln!(
-                    "BENCH {name} {rep_kind}: wall {wall:.2} s | аудио {audio_s:.1} с | \
-                     throughput {:.2} реч-с/с | VRAM max {vram_max} МБ | GPU util {util_avg:.0}% | \
-                     CPU {cpu_avg:.0}% | {}",
-                    audio_s / wall as f64,
-                    res.summary
-                );
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        std::env::remove_var("SHTORM_GUI_BATCH_POOL");
-    }
-
-    /// G6.2 §16: бенчмарк РЕАЛЬНОГО GUI-пути — штатный экономичный режим
-    /// 1×2 против гибрида 2×2 (threads=4 и threads=2) на наборе main12.
-    /// Прогрев + 3 измеренных повтора на режим, каждый — новый каталог.
-    /// Cold wall — полный `execute_batch` (включая загрузки Pocket);
-    /// Warm wall — от `BatchWorkersReady` (все воркеры готовы) до последнего
-    /// `FileDone`: ни загрузок моделей, ни preflight в окне (методика P2B.3,
-    /// но в событиях GUI, а не в межпроцессном гейте). Побитовая сверка всех
-    /// WAV каждого прогона с эталоном экономичного режима.
-    #[test]
-    #[ignore = "длительный бенчмарк CUDA (~15 мин): 3 режима × (прогрев + 3 повтора)"]
-    fn real_batch_cuda_hybrid_bench() {
-        fn gpu_sample() -> Option<(u64, u64)> {
-            let out = std::process::Command::new("nvidia-smi")
-                .args([
-                    "--query-gpu=utilization.gpu,memory.used",
-                    "--format=csv,noheader,nounits",
-                ])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let t = String::from_utf8_lossy(&out.stdout);
-            let mut it = t.lines().next()?.trim().split(',');
-            Some((
-                it.next()?.trim().parse().ok()?,
-                it.next()?.trim().parse().ok()?,
-            ))
-        }
-        fn cpu_sample() -> Option<u64> {
-            let out = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter \"Name='_Total'\" -Property PercentProcessorTime).PercentProcessorTime",
-                ])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-        }
-
-        let parts = p2b3_parts();
-        let src_dir = parts[0].parent().unwrap().to_path_buf();
-        let base = tmpdir("g62_bench");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(std::sync::Mutex::new((0u64, 0u64, 0u64, 0u64, 0u64)));
-        // (max_vram_mb, sum_util, n_util, sum_cpu, n_cpu)
-        {
-            let stop = Arc::clone(&stop);
-            let stats = Arc::clone(&stats);
-            std::thread::spawn(move || {
-                let mut i = 0u32;
-                while !stop.load(Ordering::Relaxed) {
-                    if let Some((util, used)) = gpu_sample() {
-                        let mut s = stats.lock().unwrap();
-                        s.0 = s.0.max(used);
-                        s.1 += util;
-                        s.2 += 1;
-                    }
-                    if i.is_multiple_of(4) {
-                        if let Some(cpu) = cpu_sample() {
-                            let mut s = stats.lock().unwrap();
-                            s.3 += cpu;
-                            s.4 += 1;
-                        }
-                    }
-                    i += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-            });
-        }
-
-        // (имя, режим, threads): экономичный 1×2 и гибрид 2×2 в двух профилях
-        let economy = crate::settings::ParallelProfile::Optimal;
-        let maxspeed = crate::settings::ParallelProfile::Productive;
-        let modes: [(&str, crate::settings::ParallelProfile, u32); 3] = [
-            ("gui1x2_t4", economy, 4),
-            ("gui2x2_t4", maxspeed, 4),
-            ("gui2x2_t2", maxspeed, 2),
-        ];
-        // эталон байтов: первый успешный прогон экономичного режима
-        let mut reference: Option<Vec<(PathBuf, Vec<u8>)>> = None;
-        let mut table: Vec<String> = Vec::new();
-        for (name, mode, threads) in modes {
-            for rep in 0..=3u32 {
-                let d = base.join(format!("{name}_r{rep}"));
-                let mut s = p2b3_settings(&d, None);
-                s.out_dir = d.join("out").display().to_string();
-                s.parallel_cuda.profile = mode;
-                s.parallel_cuda.ort_threads = threads;
-                s.clamped();
-                {
-                    let mut st = stats.lock().unwrap();
-                    *st = (0, 0, 0, 0, 0);
-                }
-                // warm-окно: готовность всех воркеров → последний FileDone
-                let ready_at: Arc<std::sync::Mutex<Option<Instant>>> =
-                    Arc::new(std::sync::Mutex::new(None));
-                let last_done: Arc<std::sync::Mutex<Option<Instant>>> =
-                    Arc::new(std::sync::Mutex::new(None));
-                let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = {
-                    let ready_at = Arc::clone(&ready_at);
-                    let last_done = Arc::clone(&last_done);
-                    Arc::new(move |ev| match &ev {
-                        JobEvent::BatchWorkersReady { .. } => {
-                            let mut g = ready_at.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(Instant::now());
-                            }
-                        }
-                        JobEvent::FileDone { .. } => {
-                            *last_done.lock().unwrap() = Some(Instant::now());
-                        }
-                        _ => {}
-                    })
-                };
-                let t0 = Instant::now();
-                let res = execute_batch(&s, &src_dir, &Arc::new(AtomicBool::new(false)), &emit);
-                let cold = t0.elapsed().as_secs_f32();
-                assert_eq!(
-                    res.status,
-                    JobStatus::Completed,
-                    "{name} r{rep}: {}",
-                    res.summary
-                );
-                let report = res.batch.expect("отчёт");
-                assert!(report.completed() == parts.len(), "{}", report.summary());
-                let warm = match (*ready_at.lock().unwrap(), *last_done.lock().unwrap()) {
-                    (Some(r), Some(l)) if l > r => Some((l - r).as_secs_f32()),
-                    _ => None,
-                };
-                // аудио набора — по размерам WAV (PCM16 mono 24 кГц)
-                let audio_s: f64 = std::fs::read_dir(d.join("out"))
-                    .unwrap()
-                    .filter_map(|e| e.ok())
-                    .filter(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .ends_with(".wav")
-                    })
-                    .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
-                    .map(|len| len.saturating_sub(44) as f64 / 48_000.0)
-                    .sum();
-                // побитовая сверка с эталоном (равносильно сверке SHA256)
-                let mut writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-                for part in &parts {
-                    let name_f = part.file_name().unwrap();
-                    let p = d.join("out").join(name_f).with_extension("wav");
-                    let bytes = std::fs::read(&p).unwrap_or_default();
-                    writes.push((p.clone(), bytes));
-                }
-                match &reference {
-                    None => reference = Some(writes.clone()),
-                    Some(refer) => {
-                        for (i, (p, bytes)) in writes.iter().enumerate() {
-                            assert_eq!(
-                                bytes,
-                                &refer[i].1,
-                                "{name} r{rep}: {} побитово отличается от эталона 1×2",
-                                p.display()
-                            );
-                        }
-                    }
-                }
-                let (vram_max, util_avg, cpu_avg) = {
-                    let st = stats.lock().unwrap();
-                    (
-                        st.0,
-                        if st.2 > 0 {
-                            st.1 as f64 / st.2 as f64
-                        } else {
-                            0.0
-                        },
-                        if st.4 > 0 {
-                            st.3 as f64 / st.4 as f64
-                        } else {
-                            0.0
-                        },
-                    )
-                };
-                let kind = if rep == 0 { "warmup" } else { "measured" };
-                let line = format!(
-                    "BENCH {name} {kind}: cold {cold:.2} s | warm {} | аудио {audio_s:.1} с | \
-                     throughput {:.2} реч-с/с (cold) | VRAM max {vram_max} МБ | GPU util \
-                     {util_avg:.0}% | CPU {cpu_avg:.0}% | Pocket {} | процессов {} | {}",
-                    warm.map(|w| format!("{w:.2} s (всего {:.2} реч-с/с)", audio_s / w as f64))
-                        .unwrap_or_else(|| "-".into()),
-                    audio_s / cold as f64,
-                    report
-                        .pool_loads
-                        .map(|v| v.to_string())
-                        .unwrap_or("-".into()),
-                    report
-                        .pool_processes
-                        .map(|v| v.to_string())
-                        .unwrap_or("-".into()),
-                    report.summary()
-                );
-                eprintln!("{line}");
-                if rep > 0 {
-                    table.push(line);
-                }
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        eprintln!("==== ИТОГИ G6.2 BENCH (3 измеренных повтора) ====");
-        for line in &table {
-            eprintln!("{line}");
-        }
     }
 }

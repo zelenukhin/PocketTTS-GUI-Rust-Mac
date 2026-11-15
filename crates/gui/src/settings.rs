@@ -132,12 +132,8 @@ pub struct GuiSettings {
     pub model_dir: String,
     /// Базовый каталог ONNX-моделей (fast = {base}/ru-v2-fast, slow = …slow).
     pub onnx_base: String,
-    pub device: DeviceChoice,
-    pub device_id: i32,
     /// Явный путь onnxruntime.dll CPU (пусто — авто-поиск в deps проекта).
     pub ort_cpu_dll: String,
-    /// Явный путь onnxruntime.dll CUDA (пусто — авто: deps/portable).
-    pub ort_gpu_dll: String,
     /// Intra-op потоки ORT (паритет с CLI --threads, дефолт 4).
     pub threads: u32,
     // Параметры генерации
@@ -171,15 +167,12 @@ pub struct GuiSettings {
     /// ошибкой, значения вне диапазона клампятся только в виджете.
     #[serde(default = "default_max_chunk_chars")]
     pub max_chunk_chars: u32,
-    /// None = автомат по устройству (CPU 2 / CUDA 1), ручной выбор не
-    /// перезаписывается при смене устройства. G6.6: поле управляет ТОЛЬКО
-    /// воркерами чанков одиночного файла; пакетная обработка —
-    /// `parallel_cpu`/`parallel_cuda`.
+    /// None = автомат (2), ручной выбор не перезаписывается. G6.6: поле
+    /// управляет ТОЛЬКО воркерами чанков одиночного файла; пакетная
+    /// обработка — `parallel_cpu`.
     pub workers: Option<u32>,
-    /// G6.6: пакетная параллельная обработка CPU (независимо от CUDA).
+    /// G6.6: пакетная параллельная обработка.
     pub parallel_cpu: ParallelSettings,
-    /// G6.6: пакетная параллельная обработка CUDA (независимо от CPU).
-    pub parallel_cuda: ParallelSettings,
     // Вывод
     pub format: OutputFormatChoice,
     pub mp3_preset: String,
@@ -251,13 +244,7 @@ impl ModelChoice {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DeviceChoice {
-    Cpu,
-    Cuda,
-}
-
-// ============ G6.6: единая модель параллельной обработки CPU/CUDA ============
+// ============ G6.6: единая модель параллельной обработки ============
 
 /// G6.6: профиль параллельной обработки. Пресеты задают ПОЛНУЮ конфигурацию
 /// (P/W/F/T); ручная правка любого поля переводит профиль в `Custom`.
@@ -280,7 +267,7 @@ impl ParallelProfile {
     }
 }
 
-/// G6.6/G6.7: единая модель параллельной обработки для CPU и CUDA.
+/// G6.6/G6.7: единая модель параллельной обработки.
 ///
 /// Определения (ТЗ G6.7):
 /// - `processes` — число ДОЧЕРНИХ рабочих процессов с Pocket (не считая
@@ -321,29 +308,9 @@ impl Default for ParallelSettings {
     }
 }
 
-/// Диапазоны процессов/воркеров по устройству (начальный безопасный
-/// диапазон ТЗ G6.6: CPU P 1..=4 / W 1..=4; CUDA P 1..=2 / W 1..=2,
-/// всего не более 4 Pocket).
-pub fn parallel_limits(device: DeviceChoice) -> (u32, u32) {
-    match device {
-        DeviceChoice::Cpu => (4, 4),
-        DeviceChoice::Cuda => (2, 2),
-    }
-}
-
-/// G6.7.1: расчётная потребность VRAM (МБ) по методике VRAM-префлайта
-/// G6.1/G6.6: N × 2355 МБ на Pocket + запас 900 МБ (однопроцессный пул,
-/// ≤2 Pocket) / 1500 МБ (мультипроцесс или >2 Pocket — консервативный
-/// запас по пикам P2B.3). ЕДИНАЯ формула для GUI и preflight (`job.rs`);
-/// перевод MB → GB выполняется ровно один раз — в GUI.
-pub fn vram_need_mb(pockets: u32, multiprocess: bool) -> u64 {
-    let per_worker_mb: u64 = 2355;
-    let reserve_mb: u64 = if multiprocess || pockets > 2 {
-        1500
-    } else {
-        900
-    };
-    pockets as u64 * per_worker_mb + reserve_mb
+/// Лимиты параллельной обработки (процессы, чанки) — CPU-конфигурация.
+pub fn parallel_limits() -> (u32, u32) {
+    (2, 2)
 }
 
 /// Оценка RAM одного CPU-воркера (Pocket, 5 ONNX-сессий), МБ — по замерам
@@ -377,10 +344,10 @@ impl ParallelSettings {
         self.processes.saturating_mul(self.workers_per_process)
     }
 
-    /// Зажим в жёсткие диапазоны устройства (валидация ТЗ G6.7 §7:
+    /// Зажим в жёсткие диапазоны (валидация ТЗ G6.7 §7:
     /// C ≤ P×W; общий предел P×W ≤ 4 Pocket; T ≤ 16; без переполнений).
-    pub fn clamp_for_device(&mut self, device: DeviceChoice) {
-        let (pmax, wmax) = parallel_limits(device);
+    pub fn clamp(&mut self) {
+        let (pmax, wmax) = parallel_limits();
         self.processes = self.processes.clamp(1, pmax);
         self.workers_per_process = self.workers_per_process.clamp(1, wmax);
         // общий предел Pocket: не более 4 на задание (первая реализация G6.7)
@@ -393,11 +360,6 @@ impl ParallelSettings {
         self.ort_threads = self.ort_threads.clamp(1, 16);
         let pockets = self.total_pockets();
         self.max_concurrent_chunks = self.max_concurrent_chunks.clamp(1, pockets);
-    }
-
-    pub fn clamped_for_device(mut self, device: DeviceChoice) -> Self {
-        self.clamp_for_device(device);
-        self
     }
 
     /// G6.7.1: планируемое к ЗАГРУЗКЕ число Pocket — единая семантика для
@@ -446,64 +408,33 @@ impl ParallelSettings {
         )
     }
 
-    /// Пресет «Оптимальный» (баланс скорости, RAM/VRAM и времени первого
-    /// результата). CPU: 1 процесс, W = clamp(floor(logical/4), 1, 4) с
+    /// Пресет «Оптимальный» (баланс скорости, RAM и времени первого
+    /// результата): 1 процесс, W = clamp(floor(logical/4), 1, 4) с
     /// ограничением по свободной RAM (исследованное правило), C=W, T=4.
-    /// CUDA: 1×2, C=2, T=4 (кандидат ТЗ G6.7 для чанк-пула).
-    pub fn preset_optimal(
-        device: DeviceChoice,
-        logical_cpus: usize,
-        precision: ModelPrecision,
-    ) -> Self {
-        match device {
-            DeviceChoice::Cpu => {
-                let mut w = (logical_cpus / 4).clamp(1, 4) as u32;
-                w = ram_limit_workers(w, available_ram_mb(), precision);
-                Self {
-                    profile: ParallelProfile::Optimal,
-                    processes: 1,
-                    workers_per_process: w,
-                    max_concurrent_chunks: w,
-                    ort_threads: 4,
-                }
-            }
-            DeviceChoice::Cuda => Self {
-                profile: ParallelProfile::Optimal,
-                processes: 1,
-                workers_per_process: 2,
-                max_concurrent_chunks: 2,
-                ort_threads: 4,
-            },
+    pub fn preset_optimal(logical_cpus: usize, precision: ModelPrecision) -> Self {
+        let mut w = (logical_cpus / 4).clamp(1, 4) as u32;
+        w = ram_limit_workers(w, available_ram_mb(), precision);
+        Self {
+            profile: ParallelProfile::Optimal,
+            processes: 1,
+            workers_per_process: w,
+            max_concurrent_chunks: w,
+            ort_threads: 4,
         }
     }
 
-    /// Пресет «Производительный» (приоритет скорости генерации).
-    /// CPU: 1 процесс × до 4 Pocket × T=1 (W = clamp(floor(logical/2), 2, 4),
-    /// ограничен RAM); CUDA: 2×2, C=4, T=4 (кандидат ТЗ G6.7).
-    pub fn preset_productive(
-        device: DeviceChoice,
-        logical_cpus: usize,
-        precision: ModelPrecision,
-    ) -> Self {
-        match device {
-            DeviceChoice::Cpu => {
-                let mut w = (logical_cpus / 2).clamp(2, 4) as u32;
-                w = ram_limit_workers(w, available_ram_mb(), precision);
-                Self {
-                    profile: ParallelProfile::Productive,
-                    processes: 1,
-                    workers_per_process: w,
-                    max_concurrent_chunks: w,
-                    ort_threads: 1,
-                }
-            }
-            DeviceChoice::Cuda => Self {
-                profile: ParallelProfile::Productive,
-                processes: 2,
-                workers_per_process: 2,
-                max_concurrent_chunks: 4,
-                ort_threads: 4,
-            },
+    /// Пресет «Производительный» (приоритет скорости генерации):
+    /// 1 процесс × до 4 Pocket × T=1 (W = clamp(floor(logical/2), 2, 4),
+    /// ограничен RAM).
+    pub fn preset_productive(logical_cpus: usize, precision: ModelPrecision) -> Self {
+        let mut w = (logical_cpus / 2).clamp(2, 4) as u32;
+        w = ram_limit_workers(w, available_ram_mb(), precision);
+        Self {
+            profile: ParallelProfile::Productive,
+            processes: 1,
+            workers_per_process: w,
+            max_concurrent_chunks: w,
+            ort_threads: 1,
         }
     }
 
@@ -511,32 +442,19 @@ impl ParallelSettings {
     /// значения исследований i7-6700K/RTX 3060). Используется только при
     /// миграции старых конфигов; в GUI профиль меняется на «Свой» в момент
     /// ручной правки поля и хранится как есть.
-    pub fn detect_profile(&self, device: DeviceChoice) -> ParallelProfile {
+    pub fn detect_profile(&self) -> ParallelProfile {
         let canonical = |p: u32, w: u32, t: u32| {
             self.processes == p
                 && self.workers_per_process == w
                 && self.max_concurrent_chunks == p * w
                 && self.ort_threads == t
         };
-        match device {
-            DeviceChoice::Cpu => {
-                if canonical(1, 2, 4) {
-                    ParallelProfile::Optimal
-                } else if canonical(1, 4, 1) {
-                    ParallelProfile::Productive
-                } else {
-                    ParallelProfile::Custom
-                }
-            }
-            DeviceChoice::Cuda => {
-                if canonical(1, 2, 4) {
-                    ParallelProfile::Optimal
-                } else if canonical(2, 2, 4) {
-                    ParallelProfile::Productive
-                } else {
-                    ParallelProfile::Custom
-                }
-            }
+        if canonical(1, 2, 4) {
+            ParallelProfile::Optimal
+        } else if canonical(1, 4, 1) {
+            ParallelProfile::Productive
+        } else {
+            ParallelProfile::Custom
         }
     }
 }
@@ -607,10 +525,7 @@ impl Default for GuiSettings {
             // G4: пусто = автопоиск <exe>/models (портативно) или dev-fallback;
             // абсолютные пути профиля разработчика в дефолт не зашиваются.
             onnx_base: String::new(),
-            device: DeviceChoice::Cpu,
-            device_id: 0,
             ort_cpu_dll: String::new(),
-            ort_gpu_dll: String::new(),
             threads: 4,
             temperature: 0.3,
             decode_steps: 1,
@@ -632,7 +547,6 @@ impl Default for GuiSettings {
             max_chunk_chars: 150,
             workers: None,
             parallel_cpu: ParallelSettings::default(),
-            parallel_cuda: ParallelSettings::default(),
             format: OutputFormatChoice::Wav,
             mp3_preset: "-V2 (Высокое)".into(),
             opus_preset: "opus 64k".into(),
@@ -664,12 +578,9 @@ impl GuiSettings {
         }
     }
 
-    /// Рекомендованное число воркеров по устройству (A4: CPU 2 / CUDA 1).
+    /// Рекомендованное число воркеров (A4: 2).
     pub fn effective_workers(&self) -> u32 {
-        self.workers.unwrap_or(match self.device {
-            DeviceChoice::Cpu => 2,
-            DeviceChoice::Cuda => 1,
-        })
+        self.workers.unwrap_or(2)
     }
 
     /// Зажим значений в допустимые диапазоны (как Python GUI).
@@ -696,26 +607,18 @@ impl GuiSettings {
             self.workers = Some(w.clamp(1, 12));
         }
         // G6.6: жёсткие диапазоны параллельной обработки по устройствам
-        self.parallel_cpu.clamp_for_device(DeviceChoice::Cpu);
-        self.parallel_cuda.clamp_for_device(DeviceChoice::Cuda);
+        self.parallel_cpu.clamp();
     }
 
     /// G6.6: конфигурация пакетной параллельной обработки текущего
     /// устройства (клампы применены в `clamped()`).
     pub fn parallel_config(&self) -> ParallelSettings {
-        match self.device {
-            DeviceChoice::Cpu => self.parallel_cpu,
-            DeviceChoice::Cuda => self.parallel_cuda,
-        }
+        self.parallel_cpu
     }
 
-    /// G6.6: записать конфигурацию устройства (CPU и CUDA независимы —
-    /// переключение устройства не сбрасывает ручной выбор другого).
-    pub fn set_parallel_config(&mut self, device: DeviceChoice, cfg: ParallelSettings) {
-        match device {
-            DeviceChoice::Cpu => self.parallel_cpu = cfg,
-            DeviceChoice::Cuda => self.parallel_cuda = cfg,
-        }
+    /// G6.6: записать конфигурацию параллельной обработки.
+    pub fn set_parallel_config(&mut self, cfg: ParallelSettings) {
+        self.parallel_cpu = cfg;
     }
 }
 
@@ -749,9 +652,8 @@ pub fn load_settings(path: &Path) -> Result<GuiSettings> {
     let mut v: serde_json::Value =
         serde_json::from_str(&raw).with_context(|| format!("разобрать {}", path.display()))?;
     migrate_legacy_parallel_keys(&mut v);
-    let mut s: GuiSettings =
+    let s: GuiSettings =
         serde_json::from_value(v).with_context(|| format!("разобрать {}", path.display()))?;
-    migrate_parallel_settings(&mut s, &raw);
     Ok(s)
 }
 
@@ -763,7 +665,7 @@ fn migrate_legacy_parallel_keys(v: &mut serde_json::Value) {
     let Some(obj) = v.as_object_mut() else {
         return;
     };
-    for key in ["parallel_cpu", "parallel_cuda"] {
+    for key in ["parallel_cpu"] {
         if let Some(serde_json::Value::Object(sub)) = obj.get_mut(key) {
             if !sub.contains_key("max_concurrent_chunks") {
                 if let Some(old) = sub.remove("max_concurrent_files") {
@@ -772,48 +674,6 @@ fn migrate_legacy_parallel_keys(v: &mut serde_json::Value) {
             }
         }
     }
-}
-
-/// G6.6: одноразовая миграция пакетной параллельной конфигурации из старых
-/// ключей G6.2/G6.1 (`batch_cuda_mode`, ручные `workers` + `threads`).
-/// Выполняется ТОЛЬКО когда в конфиге нет нового ключа `parallel_cuda`:
-/// повторные загрузки уже мигрированных/пользовательских настроек ничего не
-/// подменяют. Старые ключи не удаляются (unknown-key round-trip в `extra`).
-fn migrate_parallel_settings(s: &mut GuiSettings, raw: &str) {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return; // повреждённый конфиг обрабатывается политикой вызывающего
-    };
-    if v.get("parallel_cuda").is_some() {
-        return;
-    }
-    let legacy_threads = v.get("threads").and_then(|t| t.as_u64()).unwrap_or(4) as u32;
-    let legacy_workers = v.get("workers").and_then(|w| w.as_u64()).map(|w| w as u32);
-    let max_speed = v.get("batch_cuda_mode").and_then(|m| m.as_str()) == Some("MaxSpeed");
-    s.parallel_cuda = if max_speed {
-        // прежний гибрид 2×2 → «Производительный» CUDA (та же топология)
-        ParallelSettings {
-            profile: ParallelProfile::Productive,
-            processes: 2,
-            workers_per_process: 2,
-            max_concurrent_chunks: 4,
-            ort_threads: legacy_threads.clamp(1, 16),
-        }
-    } else if let Some(w) = legacy_workers {
-        // прежний ручной выбор воркеров пула CUDA (Economy) — сохраняем
-        // выбор в пределах поддерживаемого диапазона (1..=2)
-        let w = w.clamp(1, 2);
-        ParallelSettings {
-            profile: ParallelProfile::Custom,
-            processes: 1,
-            workers_per_process: w,
-            max_concurrent_chunks: w,
-            ort_threads: legacy_threads.clamp(1, 16),
-        }
-    } else {
-        ParallelSettings::default()
-    };
-    s.parallel_cuda = s.parallel_cuda.clamped_for_device(DeviceChoice::Cuda);
-    s.parallel_cuda.profile = s.parallel_cuda.detect_profile(DeviceChoice::Cuda);
 }
 
 /// Эксклюзивная запись НОВОГО файла (`create_new`): занятое имя — отказ,
@@ -1109,17 +969,9 @@ mod tests {
     }
 
     #[test]
-    fn effective_workers_by_device_and_manual_override() {
-        let s = GuiSettings {
-            device: DeviceChoice::Cpu,
-            ..Default::default()
-        };
+    fn effective_workers_default_and_manual_override() {
+        let s = GuiSettings::default();
         assert_eq!(s.effective_workers(), 2);
-        let s = GuiSettings {
-            device: DeviceChoice::Cuda,
-            ..s
-        };
-        assert_eq!(s.effective_workers(), 1);
         let s = GuiSettings {
             workers: Some(4),
             ..s
@@ -1232,25 +1084,17 @@ mod tests {
         );
     }
 
-    /// G6.6: дефолт параллельной обработки — «Оптимальный» 1×2/F2/T4 для
-    /// обоих устройств; конфигурации CPU и CUDA независимы и переживают
-    /// round-trip; смена устройства не сбрасывает ручной выбор другого.
+    /// G6.6: дефолт параллельной обработки — «Оптимальный» 1×2/F2/T4;
+    /// конфигурация переживает round-trip; удалённые ключи старых конфигов
+    /// (device/parallel_cuda) сохраняются в extra.
     #[test]
-    fn parallel_settings_default_independent_and_round_trip() {
+    fn parallel_settings_default_and_round_trip() {
         let def = GuiSettings::default();
         assert_eq!(def.parallel_cpu, ParallelSettings::default());
-        assert_eq!(def.parallel_cuda, ParallelSettings::default());
         assert_eq!(def.parallel_cpu.profile, ParallelProfile::Optimal);
         let d = tmpdir("par_rt");
         let p = d.join("s.json");
-        let mut s = GuiSettings {
-            parallel_cuda: ParallelSettings {
-                profile: ParallelProfile::Productive,
-                processes: 2,
-                workers_per_process: 2,
-                max_concurrent_chunks: 4,
-                ort_threads: 4,
-            },
+        let s = GuiSettings {
             parallel_cpu: ParallelSettings {
                 profile: ParallelProfile::Custom,
                 processes: 2,
@@ -1260,42 +1104,30 @@ mod tests {
             },
             ..Default::default()
         };
-        s.parallel_cpu = ParallelSettings {
-            profile: ParallelProfile::Custom,
-            processes: 2,
-            workers_per_process: 1,
-            max_concurrent_chunks: 2,
-            ort_threads: 4,
-        };
-        s.parallel_cuda = ParallelSettings {
-            profile: ParallelProfile::Custom,
-            processes: 1,
-            workers_per_process: 2,
-            max_concurrent_chunks: 2,
-            ort_threads: 3,
-        };
         save_settings(&s, &p).unwrap();
         let s2 = load_settings(&p).unwrap();
-        assert_eq!(s2.parallel_cuda, s.parallel_cuda, "CUDA round-trip");
-        assert_eq!(s2.parallel_cpu, s.parallel_cpu, "CPU round-trip");
-        // переключение устройства не трогает конфигурации
-        let s3 = GuiSettings {
-            device: DeviceChoice::Cuda,
-            ..s2
-        };
-        assert_eq!(s3.parallel_cpu, s2.parallel_cpu);
-        assert_eq!(s3.parallel_config(), s2.parallel_cuda);
-        // старый конфиг без новых ключей — дефолт «Оптимальный»
-        std::fs::write(&p, r#"{"temperature": 0.4}"#).unwrap();
+        assert_eq!(s2.parallel_cpu, s.parallel_cpu, "round-trip");
+        // старый конфиг без новых ключей — дефолт «Оптимальный»; удалённые
+        // cuda-ключи старых конфигов переживают round-trip в extra
+        std::fs::write(
+            &p,
+            r#"{"temperature": 0.4, "device": "Cuda", "parallel_cuda": {"processes": 2, "workers_per_process": 2, "max_concurrent_chunks": 4, "ort_threads": 4, "profile": "Productive"}}"#,
+        )
+        .unwrap();
         let s4 = load_settings(&p).unwrap();
+        assert_eq!(s4.temperature, 0.4);
         assert_eq!(s4.parallel_cpu, ParallelSettings::default());
-        assert_eq!(s4.parallel_cuda, ParallelSettings::default());
+        assert!(
+            s4.extra.contains_key("parallel_cuda"),
+            "легаси-ключ живёт в extra: {:?}",
+            s4.extra.keys()
+        );
+        assert!(s4.extra.contains_key("device"));
     }
 
-    /// G6.6: клампы по устройствам (CPU P/W ≤4; CUDA P/W ≤2 и всего ≤4
-    /// Pocket; F ≤ P×W; T ≤16).
+    /// G6.6: клампы (P/W ≤2 и всего ≤4 Pocket; F ≤ P×W; T ≤16).
     #[test]
-    fn parallel_clamp_for_device_limits() {
+    fn parallel_clamp_limits() {
         let mut ps = ParallelSettings {
             profile: ParallelProfile::Custom,
             processes: 9,
@@ -1303,21 +1135,11 @@ mod tests {
             max_concurrent_chunks: 99,
             ort_threads: 32,
         };
-        ps.clamp_for_device(DeviceChoice::Cpu);
-        // G6.7: общий предел P×W ≤ 4 Pocket (для обоих устройств)
-        assert_eq!((ps.processes, ps.workers_per_process), (4, 1));
+        ps.clamp();
+        // G6.7: общий предел P×W ≤ 4 Pocket; P/W ≤ 2
+        assert_eq!((ps.processes, ps.workers_per_process), (2, 2));
         assert_eq!(ps.max_concurrent_chunks, 4);
         assert_eq!(ps.ort_threads, 16);
-        let mut ps = ParallelSettings {
-            profile: ParallelProfile::Custom,
-            processes: 4,
-            workers_per_process: 4,
-            max_concurrent_chunks: 16,
-            ort_threads: 1,
-        };
-        ps.clamp_for_device(DeviceChoice::Cuda);
-        assert!(ps.total_pockets() <= 4, "CUDA: всего ≤4 Pocket");
-        assert_eq!(ps.max_concurrent_chunks, ps.total_pockets());
         // F меньше P×W — легальная конфигурация, хранится как есть
         let mut ps = ParallelSettings {
             profile: ParallelProfile::Custom,
@@ -1326,16 +1148,13 @@ mod tests {
             max_concurrent_chunks: 2,
             ort_threads: 4,
         };
-        ps.clamp_for_device(DeviceChoice::Cuda);
+        ps.clamp();
         assert_eq!(ps.max_concurrent_chunks, 2);
         assert_eq!(ps.total_pockets(), 4);
-        // clamped() затрагивает обе конфигурации
         let mut s = GuiSettings::default();
         s.parallel_cpu.processes = 77;
-        s.parallel_cuda.workers_per_process = 9;
         s.clamped();
-        assert_eq!(s.parallel_cpu.processes, 4);
-        assert!(s.parallel_cuda.total_pockets() <= 4);
+        assert_eq!(s.parallel_cpu.processes, 2, "P зажат pmax=2");
     }
 
     /// G6.6: пресеты (канонические значения ТЗ §6 при 8 логических CPU и
@@ -1345,117 +1164,34 @@ mod tests {
     fn parallel_presets_canonical_values() {
         let logical = 8;
         let fp32 = shtorm_engine::ModelPrecision::Fp32;
-        let cpu_opt = ParallelSettings::preset_optimal(DeviceChoice::Cpu, logical, fp32);
+        let opt = ParallelSettings::preset_optimal(logical, fp32);
         assert_eq!(
-            (
-                cpu_opt.processes,
-                cpu_opt.workers_per_process,
-                cpu_opt.ort_threads
-            ),
+            (opt.processes, opt.workers_per_process, opt.ort_threads),
             (1, 2, 4)
         );
-        assert_eq!(cpu_opt.max_concurrent_chunks, cpu_opt.total_pockets());
-        assert_eq!(cpu_opt.profile, ParallelProfile::Optimal);
-        let cpu_prod = ParallelSettings::preset_productive(DeviceChoice::Cpu, logical, fp32);
+        assert_eq!(opt.max_concurrent_chunks, opt.total_pockets());
+        assert_eq!(opt.profile, ParallelProfile::Optimal);
+        let prod = ParallelSettings::preset_productive(logical, fp32);
         assert_eq!(
-            (
-                cpu_prod.processes,
-                cpu_prod.workers_per_process,
-                cpu_prod.ort_threads
-            ),
+            (prod.processes, prod.workers_per_process, prod.ort_threads),
             (1, 4, 1)
         );
-        let cuda_opt = ParallelSettings::preset_optimal(DeviceChoice::Cuda, logical, fp32);
-        assert_eq!(
-            (
-                cuda_opt.processes,
-                cuda_opt.workers_per_process,
-                cuda_opt.max_concurrent_chunks,
-                cuda_opt.ort_threads
-            ),
-            (1, 2, 2, 4)
-        );
-        let cuda_prod = ParallelSettings::preset_productive(DeviceChoice::Cuda, logical, fp32);
-        assert_eq!(
-            (
-                cuda_prod.processes,
-                cuda_prod.workers_per_process,
-                cuda_prod.max_concurrent_chunks,
-                cuda_prod.ort_threads
-            ),
-            (2, 2, 4, 4)
-        );
         // малое число CPU не даёт бессмысленных воркеров
-        let small = ParallelSettings::preset_optimal(DeviceChoice::Cpu, 2, fp32);
+        let small = ParallelSettings::preset_optimal(2, fp32);
         assert_eq!(small.workers_per_process, 1);
         // detect_profile по каноническим таблицам
         assert_eq!(
-            ParallelSettings::default().detect_profile(DeviceChoice::Cpu),
+            ParallelSettings::default().detect_profile(),
             ParallelProfile::Optimal
         );
-        let prod = ParallelSettings {
+        let manual = ParallelSettings {
             profile: ParallelProfile::Productive,
             processes: 2,
             workers_per_process: 2,
             max_concurrent_chunks: 4,
             ort_threads: 4,
         };
-        assert_eq!(
-            prod.detect_profile(DeviceChoice::Cuda),
-            ParallelProfile::Productive
-        );
-        assert_eq!(
-            prod.detect_profile(DeviceChoice::Cpu),
-            ParallelProfile::Custom,
-            "2×2 для CPU — не пресет"
-        );
-    }
-
-    /// G6.6: миграция старых конфигов G6.2/G6.1 (batch_cuda_mode/workers)
-    /// в parallel_cuda; повторная загрузка мигрированного файла ничего не
-    /// подменяет; прежний выбор пользователя не теряется.
-    #[test]
-    fn parallel_migration_from_legacy_batch_cuda() {
-        let d = tmpdir("par_mig");
-        let p = d.join("s.json");
-        // MaxSpeed (гибрид 2×2) → Производительный CUDA
-        std::fs::write(&p, r#"{"batch_cuda_mode": "MaxSpeed", "threads": 4}"#).unwrap();
-        let s = load_settings(&p).unwrap();
-        assert_eq!(s.parallel_cuda.profile, ParallelProfile::Productive);
-        assert_eq!(
-            (
-                s.parallel_cuda.processes,
-                s.parallel_cuda.workers_per_process
-            ),
-            (2, 2)
-        );
-        assert_eq!(s.parallel_cuda.max_concurrent_chunks, 4);
-        // Economy + ручные workers=1 → Custom 1×1 (выбор сохранён)
-        std::fs::write(&p, r#"{"batch_cuda_mode": "Economy", "workers": 1}"#).unwrap();
-        let s = load_settings(&p).unwrap();
-        assert_eq!(s.parallel_cuda.profile, ParallelProfile::Custom);
-        assert_eq!(s.parallel_cuda.workers_per_process, 1);
-        // Economy без workers → дефолт Оптимальный
-        std::fs::write(&p, r#"{"batch_cuda_mode": "Economy"}"#).unwrap();
-        let s = load_settings(&p).unwrap();
-        assert_eq!(s.parallel_cuda, ParallelSettings::default());
-        // мигрированный файл: повторная загрузка сохраняет пользовательские
-        // правки (parallel_cuda уже есть — миграция не выполняется)
-        std::fs::write(
-            &p,
-            r#"{"parallel_cuda": {"profile": "Custom", "processes": 1,
-                "workers_per_process": 1, "max_concurrent_chunks": 1,
-                "ort_threads": 2}, "batch_cuda_mode": "MaxSpeed"}"#,
-        )
-        .unwrap();
-        let s = load_settings(&p).unwrap();
-        assert_eq!(s.parallel_cuda.profile, ParallelProfile::Custom);
-        assert_eq!(s.parallel_cuda.workers_per_process, 1);
-        assert_eq!(s.parallel_cuda.ort_threads, 2);
-        // неизвестный ключ batch_cuda_mode пережил round-trip (extra)
-        save_settings(&s, &p).unwrap();
-        let raw = std::fs::read_to_string(&p).unwrap();
-        assert!(raw.contains("\"batch_cuda_mode\": \"MaxSpeed\""), "{raw}");
+        assert_eq!(manual.detect_profile(), ParallelProfile::Custom);
     }
 
     /// G6.7.1: планируемое к загрузке число Pocket (P=1 → min(W,C);
@@ -1479,33 +1215,6 @@ mod tests {
             (2, 2, 4, 4),
         ] {
             assert_eq!(ps(p, w, c).planned_pockets(), want, "P{p}×W{w} C{c}");
-        }
-    }
-
-    /// G6.7.1: расчёт VRAM в МБ по методике префлайта; MB→GB один раз и
-    /// без обнуления от смешения единиц (прежний баг: ГБ-коэффициенты
-    /// делились на 1000 ещё раз → «0.0 ГБ»).
-    #[test]
-    fn vram_need_mb_matches_preflight_methodology() {
-        // 2 Pocket (однопроцессный пул): 2×2355 + 900 = 5610 МБ ≈ 5.6 ГБ
-        assert_eq!(vram_need_mb(2, false), 5610);
-        assert!((vram_need_mb(2, false) as f64 / 1000.0 - 5.6).abs() < 0.05);
-        // 4 Pocket (мультипроцесс или >2): 4×2355 + 1500 = 10920 МБ ≈ 10.9 ГБ
-        assert_eq!(vram_need_mb(4, true), 10920);
-        assert_eq!(
-            vram_need_mb(4, false),
-            10920,
-            ">2 Pocket — консервативный запас"
-        );
-        assert!((vram_need_mb(4, true) as f64 / 1000.0 - 10.9).abs() < 0.05);
-        // 2 Pocket мультипроцесс (например 2×1): запас 1500
-        assert_eq!(vram_need_mb(2, true), 6210);
-        // никакая конфигурация не даёт нулевую/абсурдную оценку
-        for pockets in 1..=4u32 {
-            for mp in [false, true] {
-                let gb = vram_need_mb(pockets, mp) as f64 / 1000.0;
-                assert!(gb > 3.0 && gb < 12.0, "pockets={pockets} mp={mp}: {gb}");
-            }
         }
     }
 

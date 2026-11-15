@@ -41,8 +41,6 @@ struct Args {
     ffmpeg: Option<PathBuf>,
     #[arg(long, default_value = "cpu")]
     device: String,
-    #[arg(long, default_value_t = 0)]
-    device_id: i32,
     #[arg(long, default_value_t = 4)]
     threads: usize,
     #[arg(long, default_value_t = 0.3)]
@@ -153,7 +151,7 @@ fn run() -> Result<ExitCode> {
         args.max_chunk_chars
     );
     if std::env::var("ORT_DYLIB_PATH").is_err() {
-        bail!("ORT_DYLIB_PATH не задан (см. tools/smoke-cpu.ps1 / smoke-cuda.ps1)");
+        bail!("ORT_DYLIB_PATH не задан (см. tools/smoke-cpu.ps1)");
     }
     let format = parse_format(&args.format)?;
     // политика безопасности: существующие файлы не трогаем (синк тоже проверит)
@@ -173,8 +171,7 @@ fn run() -> Result<ExitCode> {
 
     let device = match args.device.as_str() {
         "cpu" => Device::Cpu,
-        "cuda" => Device::cuda(args.device_id),
-        other => bail!("--device cpu|cuda, получено {other}"),
+        other => bail!("--device cpu, получено {other}"),
     };
     let precision = match args.precision.trim().to_ascii_lowercase().as_str() {
         "fp32" => ModelPrecision::Fp32,

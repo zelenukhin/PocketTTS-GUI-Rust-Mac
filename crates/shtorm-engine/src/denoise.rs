@@ -92,7 +92,6 @@ impl Denoiser {
         let t = std::time::Instant::now();
         let session = crate::pocket::session_builder(
             ort::session::builder::GraphOptimizationLevel::Level3,
-            &crate::pocket::Device::Cpu,
             threads,
             "denoise",
         )?

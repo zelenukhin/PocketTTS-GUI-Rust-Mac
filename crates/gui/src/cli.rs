@@ -33,7 +33,7 @@ pub enum CliCommand {
     PortableSelftestBatch,
     PortableSelftestCancel,
     /// G6.2: headless-проверка гибридного пула 2×2 на fake-движке (тишина):
-    /// шесть файлов через два дочерних worker-процесса, без ONNX/CUDA.
+    /// шесть файлов через два дочерних worker-процесса, без ONNX.
     PortableSelftestHybrid,
     /// G6.2: ВНУТРЕННИЙ режим worker-процесса гибридного пула (запускает
     /// только диспетчер GUI): имя Named Pipe, к которому подключиться.
@@ -70,7 +70,7 @@ pub fn usage_text() -> String {
      \x20 --help | -h                 эта справка (окно не открывается)\n\
      Опции диагностических режимов (только вместе с командой выше,\n\
      каждая опция — ровно один раз):\n\
-     \x20 --device cpu|cuda           устройство синтеза\n\
+     \x20 --device cpu                 устройство синтеза\n\
      \x20 --format wav|mp3|opus       формат вывода\n\
      \x20 --hold-ms <мс>              задержка перед выходом (неотрицательное целое)\n"
         .into()
@@ -84,7 +84,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let mut command: Option<CliCommand> = None;
     let mut saw_option = false;
     // G6.1.2: повтор опции — ошибка независимо от совпадения значений
-    // (прежде `--device cpu --device cuda` проходили парсер, а
+    // (прежде `--device cpu --device cpu` проходили парсер, а
     // `apply_overrides` молча брал первое значение).
     let mut seen = SeenOptions::default();
     let mut i = 0usize;
@@ -191,11 +191,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
 fn validate_option_value(key: &str, value: &str) -> Result<(), String> {
     match key {
         "--device" => {
-            if value.eq_ignore_ascii_case("cpu") || value.eq_ignore_ascii_case("cuda") {
+            if value.eq_ignore_ascii_case("cpu") {
                 Ok(())
             } else {
                 Err(format!(
-                    "недопустимое значение {key}: «{value}» (ожидается cpu или cuda)"
+                    "недопустимое значение {key}: «{value}» (ожидается cpu)"
                 ))
             }
         }
@@ -286,8 +286,8 @@ mod tests {
     #[test]
     fn options_valid_in_any_order() {
         for ok in [
-            vec!["--portable-check", "--device", "cuda"],
-            vec!["--device", "cuda", "--portable-check"],
+            vec!["--portable-check", "--device", "cpu"],
+            vec!["--device", "cpu", "--portable-check"],
             vec!["--portable-selftest", "--format", "MP3"],
             vec!["--portable-selftest-batch", "--hold-ms", "500"],
             vec![
@@ -328,15 +328,15 @@ mod tests {
             vec!["--portable-check", "--hold-ms", "abc"],
             vec!["--portable-check", "--device"], // значение отсутствует
             vec!["--portable-check", "--device", "--format"], // значение = опция
-            vec!["--device", "cuda"],             // опция без команды
+            vec!["--device", "gpu"],              // опция без команды
             vec!["--portable-check", "--portable-check"], // команда дважды
             vec!["--help", "--portable-check"],   // help + команда
             vec!["--portable-check", "extra-positional"], // посторонний аргумент
             // G6.1.2: повтор опции — ошибка (разные значения)
-            vec!["--portable-check", "--device", "cpu", "--device", "cuda"],
+            vec!["--portable-check", "--device", "cpu", "--device", "gpu"],
             // G6.1.2: повтор опции с ОДИНАКОВЫМ значением — тоже ошибка
-            vec!["--portable-check", "--device", "cuda", "--device", "cuda"],
-            vec!["--device", "cpu", "--portable-check", "--device", "cuda"],
+            vec!["--portable-check", "--device", "gpu", "--device", "cpu"],
+            vec!["--device", "cpu", "--portable-check", "--device", "gpu"],
             vec!["--portable-check", "--format", "wav", "--format", "mp3"],
             vec!["--portable-check", "--hold-ms", "10", "--hold-ms", "20"],
         ] {
@@ -356,7 +356,7 @@ mod tests {
             "--device",
             "cpu",
             "--device",
-            "cuda",
+            "gpu",
         ]))
         .unwrap_err();
         assert!(e.contains("--device"), "{e}");
@@ -380,8 +380,8 @@ mod tests {
     fn accepted_args_have_single_occurrence_of_each_option() {
         let accepted = [
             vec!["--portable-check"],
-            vec!["--portable-check", "--device", "cuda"],
-            vec!["--device", "cuda", "--portable-check"],
+            vec!["--portable-check", "--device", "cpu"],
+            vec!["--device", "cpu", "--portable-check"],
             vec![
                 "--hold-ms",
                 "0",
@@ -402,7 +402,7 @@ mod tests {
         }
         // все повторы отвергаются — «первое значение выигрывает» невозможно
         for dup in [
-            vec!["--portable-check", "--device", "cpu", "--device", "cuda"],
+            vec!["--portable-check", "--device", "cpu", "--device", "gpu"],
             vec!["--portable-check", "--format", "wav", "--format", "wav"],
             vec!["--portable-check", "--hold-ms", "0", "--hold-ms", "0"],
         ] {
@@ -440,7 +440,7 @@ mod tests {
             "--internal-batch-worker",
             r"\\.\pipe\x",
             "--device",
-            "cuda"
+            "gpu"
         ]))
         .is_err());
     }

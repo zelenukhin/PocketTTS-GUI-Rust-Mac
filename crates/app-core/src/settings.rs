@@ -27,7 +27,7 @@ pub struct SynthSettings {
     pub pause_scale: f32,
     /// Пауза абзаца, с (GUI: 0–3).
     pub paragraph_pause_s: f32,
-    /// Устройство: "Auto" | "CPU" | "CUDA" (как в GUI; резолв — в app-core).
+    /// Устройство: "Auto" | "CPU" (как в GUI; резолв — в app-core).
     pub device: String,
     /// Число процессов/инстансов синтеза (GUI: 1–12).
     pub num_model_instances: u32,

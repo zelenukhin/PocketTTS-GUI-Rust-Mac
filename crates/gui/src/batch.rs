@@ -172,7 +172,7 @@ pub struct BatchReport {
     /// G6.1: число постоянных воркеров пула (файлов обрабатывается
     /// одновременно столько же).
     pub pool_workers: Option<usize>,
-    /// G6.2: гибридный режим — число ДОЧЕРНИХ ПРОЦЕССОВ CUDA-инференса
+    /// G6.2: гибридный режим — число ДОЧЕРНИХ ПРОЦЕССОВ синтеза
     /// (None — однопроцессные пути G6.1/G3).
     pub pool_processes: Option<usize>,
 }
@@ -253,7 +253,7 @@ impl BatchReport {
             ));
         }
         if let Some(p) = self.pool_processes {
-            s.push_str(&format!(" | процессов CUDA: {p}"));
+            s.push_str(&format!(" | процессов: {p}"));
         }
         match self.status() {
             BatchStatus::Cancelled => s.push_str(" | ОТМЕНЕНО"),

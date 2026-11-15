@@ -1,15 +1,14 @@
-//! smoke — смоук-тест движка Shtorm на Windows (CPU или CUDA, FP32).
+//! smoke — смоук-тест движка Shtorm на Windows (CPU, FP32).
 //!
 //! Загружает модель, кодирует голосовой WAV, синтезирует фразу(ы) с per-chunk
 //! seed, применяет яркость/денойз по флагам, пишет один WAV и печатает
-//! диагностику: провайдеры, RTF, память процесса, VRAM.
+//! диагностику: провайдеры, RTF, память процесса.
 //!
 //! Пример (CPU):
 //!   set ORT_DYLIB_PATH=deps\ort-cpu\onnxruntime.dll
 //!   smoke --model-dir <...>\build\onnx\ru-v2-slow --voice <...>.wav \
 //!         --text "Стр+елки час+ов показ+ывали п+олночь." --out out\smoke_cpu.wav
-//! Пример (CUDA): см. tools/smoke-cuda.ps1 (dylib GPU + PATH с CUDA/cuDNN DLL).
-
+//!
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
@@ -35,7 +34,7 @@ fn parse_eos_tail(s: &str) -> Result<EosTail, String> {
 }
 
 #[derive(Parser, Debug)]
-#[command(about = "Shtorm PocketTTS smoke test (FP32, CPU/CUDA)")]
+#[command(about = "Shtorm PocketTTS smoke test (FP32, CPU)")]
 struct Args {
     /// Каталог модели (flow_lm_main.onnx, mimi_*.onnx, tokenizer.model, ...)
     #[arg(long)]
@@ -49,11 +48,9 @@ struct Args {
     /// Выходной WAV
     #[arg(long, default_value = "smoke_out.wav")]
     out: PathBuf,
-    /// cpu | cuda
+    /// cpu
     #[arg(long, default_value = "cpu")]
     device: String,
-    #[arg(long, default_value_t = 0)]
-    device_id: i32,
     /// Intra-op потоки ONNX Runtime (CPU)
     #[arg(long, default_value_t = 4)]
     threads: usize,
@@ -116,8 +113,7 @@ fn main() -> Result<()> {
 
     let device = match args.device.as_str() {
         "cpu" => Device::Cpu,
-        "cuda" => Device::cuda(args.device_id),
-        other => bail!("--device: только cpu|cuda, получено {other}"),
+        other => bail!("--device: только cpu, получено {other}"),
     };
     let precision = match args.precision.trim().to_ascii_lowercase().as_str() {
         "fp32" => ModelPrecision::Fp32,
@@ -131,7 +127,6 @@ fn main() -> Result<()> {
     };
 
     let mem0 = app_core::diagnostics::process_memory().ok();
-    let vram0 = app_core::diagnostics::gpu_total_used_mb();
 
     // ort::init читает ORT_DYLIB_PATH; ошибка загрузки dylib — фатальна (без
     // молчаливого фолбэка).
@@ -227,46 +222,6 @@ fn main() -> Result<()> {
         }
     }
 
-    if device.is_cuda() {
-        // Требование: наличие CUDAExecutionProvider не доказывает GPU-вычисления.
-        // Успешный CUDA-статус возможен ТОЛЬКО с подтверждением (VRAM-дельта);
-        // при недоступной проверке или признаках CPU-fallback — ошибка (exit != 0).
-        match (vram0, app_core::diagnostics::gpu_total_used_mb()) {
-            (Some(v0), Some(v1)) => {
-                println!(
-                    "GPU total VRAM: {v0:.0} -> {v1:.0} MB (Δ {:+.0} MB)",
-                    v1 - v0
-                );
-                // Windows WDDM: per-process память часто недоступна; дельта totals —
-                // рабочий признак, per-process только дополнительный.
-                let own = app_core::diagnostics::vram_used_mb(app_core::diagnostics::pid());
-                println!("this process VRAM (nvidia-smi compute-apps): {own:.0} MB");
-                if (v1 - v0) < 64.0 && own < 1.0 {
-                    bail!(
-                        "CUDA выбран, но признаков GPU-вычислений нет (VRAM не выросла:                          {v0:.0}->{v1:.0} MB): вероятен полный CPU fallback. Проверьте dylib                          (GPU-сборка?), PATH (cudart64_12, cublas64_12, cudnn64_9) и DLL-пакет."
-                    );
-                }
-            }
-            (None, _) | (_, None) => {
-                bail!(
-                    "CUDA выбран, но проверка GPU недоступна (nvidia-smi не отвечает):                      успешный CUDA-статус без подтверждения не выдаётся"
-                );
-            }
-        }
-    } else if let (Some(v0), Some(v1)) = (vram0, app_core::diagnostics::gpu_total_used_mb()) {
-        // CPU-режим: информация без строгих требований
-        println!(
-            "GPU total VRAM: {v0:.0} -> {v1:.0} MB (Δ {:+.0} MB)",
-            v1 - v0
-        );
-    }
-    if let Some(parent) = args.out.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    audio_processing::write_wav16(&args.out, POCKET_RATE, &all)
-        .with_context(|| format!("write {}", args.out.display()))?;
     println!(
         "WAV: {} ({:.2} s, {} chunks, суммарный RTF {:.3})",
         args.out.display(),

@@ -1,6 +1,6 @@
 //! G6.1: постоянный пул воркеров для пакетной обработки файлов.
 //!
-//! Модель (по результатам CUDA-P2B.2/P2B.3):
+//! Модель (по результатам исследований пула P2B.2/P2B.3):
 //! - N воркеров, каждый владеет СВОИМ `Pocket`/ONNX-сессиями, создан один раз
 //!   до первого файла и живёт до конца пакета;
 //! - один файл целиком обрабатывается одним воркером (чанки не распределяются
@@ -457,7 +457,7 @@ mod tests {
                 let mut g = created_c.lock().unwrap();
                 *g += 1;
                 if wid == 1 {
-                    anyhow::bail!("нет VRAM");
+                    anyhow::bail!("нет памяти");
                 }
                 Ok(Mock {
                     id: wid as u32,
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(spawned.slots.len(), 2);
         assert_eq!(spawned.load_ms.len(), 2);
         assert_eq!(spawned.failures.len(), 1);
-        assert!(spawned.failures[0].1.contains("нет VRAM"));
+        assert!(spawned.failures[0].1.contains("нет памяти"));
         assert_eq!(
             *created.lock().unwrap(),
             3,

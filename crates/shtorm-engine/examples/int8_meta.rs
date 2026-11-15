@@ -1,12 +1,12 @@
 //! G6.3a: INT8-диагностика — загрузка FP32/INT8-графов через тот же билдер
-//! сессий, что в `Pocket::load` (Level3, CUDA+CPU или CPU), и сверка
+//! сессий, что в `Pocket::load` (Level3, CPU), и сверка
 //! интерфейсов сессии. Несовместимый оператор = ошибка создания сессии
 //! («not supported by any EP»), поэтому успешная загрузка — фактическая
 //! проверка поддержки EP, а не предположение.
 //!
 //! Запуск:
 //!   ORT_DYLIB_PATH=... cargo run --release -p shtorm-engine --example \
-//!     int8_meta -- <model_dir> [--cpu|--cuda] [--out FILE]
+//!     int8_meta -- <model_dir> [--out FILE]
 
 use anyhow::{Context, Result};
 use ort::session::builder::GraphOptimizationLevel;
@@ -25,21 +25,13 @@ fn describe(io: &ort::value::Outlet) -> String {
     }
 }
 
-fn load(dir: &std::path::Path, stem: &str, cpu: bool) -> Result<Session> {
+fn load(dir: &std::path::Path, stem: &str) -> Result<Session> {
     let path = dir.join(format!("{stem}.onnx"));
     let mut builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(4)?;
-    builder = if cpu {
-        use ort::ep::CPU;
-        builder.with_execution_providers([CPU::default().build()])?
-    } else {
-        use ort::ep::{CPU, CUDA};
-        builder.with_execution_providers([
-            CUDA::default().with_device_id(0).with_tf32(false).build(),
-            CPU::default().build(),
-        ])?
-    };
+    use ort::ep::CPU;
+    builder = builder.with_execution_providers([CPU::default().build()])?;
     builder
         .commit_from_file(&path)
         .with_context(|| format!("load {}", path.display()))
@@ -49,13 +41,8 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let dir = PathBuf::from(
         args.next()
-            .context("usage: int8_meta <model_dir> [--cpu|--cuda] [--out FILE]")?,
+            .context("usage: int8_meta <model_dir> [--out FILE]")?,
     );
-    let cpu = match args.next().as_deref() {
-        Some("--cpu") => true,
-        Some("--cuda") => false,
-        other => anyhow::bail!("ожидается --cpu или --cuda, получено {other:?}"),
-    };
     let out_path = match args.next().as_deref() {
         Some("--out") => Some(PathBuf::from(args.next().context("--out требует путь")?)),
         Some(other) => anyhow::bail!("неизвестный аргумент {other}"),
@@ -83,11 +70,11 @@ fn main() -> Result<()> {
         }
         None => Box::new(std::io::stdout()),
     };
-    let ep = if cpu { "CPU" } else { "CUDA+CPU" };
+    let ep = "CPU";
     for (fp32, int8) in pairs {
         for stem in [*fp32, *int8] {
             let t = std::time::Instant::now();
-            match load(&dir, stem, cpu) {
+            match load(&dir, stem) {
                 Ok(s) => {
                     let line = format!(
                         "{stem}: OK via {ep} ({} ms), inputs={} outputs={}",
@@ -112,7 +99,7 @@ fn main() -> Result<()> {
         }
     }
     for stem in fp32_only {
-        match load(&dir, stem, cpu) {
+        match load(&dir, stem) {
             Ok(_) => writeln!(w, "{stem}: OK via {ep} (always-FP32 baseline)")?,
             Err(e) => writeln!(w, "{stem}: FAIL via {ep}: {e:#}")?,
         }

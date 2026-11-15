@@ -4,7 +4,7 @@
 //! 1. явный путь пользователя (абсолютный; относительный трактуется от
 //!    каталога exe, а не от текущего рабочего каталога/ярлыка);
 //! 2. подкаталоги портативного дистрибутива рядом с exe:
-//!    `models/`, `onnxruntime/cpu/`, `onnxruntime/cuda/`, `ffmpeg/`;
+//!    `models/`, `onnxruntime/`, `ffmpeg/`;
 //! 3. каталоги проекта (`Cargo.toml` + `deps/`) — только режим разработки;
 //! 4. существующий документированный fallback (dev-модели).
 //!
@@ -13,7 +13,7 @@
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
-use crate::settings::{DeviceChoice, GuiSettings, ModelChoice};
+use crate::settings::{GuiSettings, ModelChoice};
 
 /// Каталог установленного exe. Все относительные пользовательские пути
 /// считаются от него — запуск по ярлыку с другим CWD ничего не ломает.
@@ -136,9 +136,6 @@ pub fn resolve_model_base(s: &GuiSettings) -> Result<PathBuf> {
     resolve_model_base_at(&exe_dir(), s)
 }
 
-/// torch-venv с CUDA/cuDNN DLL — только dev-fallback для ort-gpu-wheel.
-const TORCH_LIB_FALLBACK: &str = r"C:\PocketTTS-GUI\venv\Lib\site-packages\torch\lib";
-
 fn same_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
         p.to_string_lossy()
@@ -153,14 +150,13 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Кандидаты ORT для одного корня: (dll, каталоги для prepended PATH).
-/// CPU и CUDA разрешаются независимо — разные каталоги и наборы DLL.
-fn ort_candidates(root: &Path, cuda: bool) -> Vec<(PathBuf, Vec<PathBuf>)> {
+/// Кандидаты ORT для одного корня: (библиотека, каталоги для prepended PATH).
+fn ort_candidates(root: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
     // macOS/Unix: имя файла — libonnxruntime.dylib/.so, dev-раскладка —
     // deps/onnxruntime/lib (архив onnxruntime-osx-arm64-*.tgz).
     #[cfg(not(windows))]
-    if !cuda {
-        return vec![
+    {
+        vec![
             (
                 root.join("onnxruntime")
                     .join("cpu")
@@ -184,32 +180,10 @@ fn ort_candidates(root: &Path, cuda: bool) -> Vec<(PathBuf, Vec<PathBuf>)> {
                     .join("libonnxruntime.dylib"),
                 vec![],
             ),
-        ];
+        ]
     }
-    if cuda {
-        let dirs = [
-            root.join("onnxruntime").join("cuda"),
-            root.join("onnxruntime").join("gpu"),
-            root.join("deps").join("portable"),
-        ];
-        let mut v: Vec<(PathBuf, Vec<PathBuf>)> = dirs
-            .into_iter()
-            .map(|d| (d.join("onnxruntime.dll"), vec![d]))
-            .collect();
-        let capi = root
-            .join("deps")
-            .join("ort-gpu-wheel")
-            .join("x")
-            .join("onnxruntime")
-            .join("capi");
-        let mut prepend = vec![capi.clone()];
-        let torch = PathBuf::from(TORCH_LIB_FALLBACK);
-        if torch.is_dir() {
-            prepend.push(torch);
-        }
-        v.push((capi.join("onnxruntime.dll"), prepend));
-        v
-    } else {
+    #[cfg(windows)]
+    {
         vec![
             (
                 root.join("onnxruntime").join("cpu").join("onnxruntime.dll"),
@@ -238,36 +212,20 @@ fn ort_candidates(root: &Path, cuda: bool) -> Vec<(PathBuf, Vec<PathBuf>)> {
 /// ORT для явно заданного корня ресурсов (используется тестами/CLI-логикой).
 /// Явный DLL из настроек имеет приоритет и не заменяется фолбэком.
 pub fn resolve_ort_dylib_in(root: &Path, s: &GuiSettings) -> Result<(PathBuf, Vec<PathBuf>)> {
-    let cuda = s.device == DeviceChoice::Cuda;
-    let explicit = if cuda {
-        s.ort_gpu_dll.trim()
-    } else {
-        s.ort_cpu_dll.trim()
-    };
+    let explicit = s.ort_cpu_dll.trim();
     if !explicit.is_empty() {
         let p = resolve_user_path(explicit);
-        anyhow::ensure!(
-            p.is_file(),
-            "onnxruntime.dll ({}) не найден: {}",
-            if cuda { "CUDA" } else { "CPU" },
-            p.display()
-        );
-        let prepend = if cuda {
-            vec![p.parent().unwrap_or(Path::new(".")).to_path_buf()]
-        } else {
-            vec![]
-        };
-        return Ok((p, prepend));
+        anyhow::ensure!(p.is_file(), "ORT-библиотека не найдена: {}", p.display());
+        return Ok((p, vec![]));
     }
-    let candidates = ort_candidates(root, cuda);
+    let candidates = ort_candidates(root);
     for (dll, prepend) in &candidates {
         if dll.is_file() {
             return Ok((dll.clone(), prepend.clone()));
         }
     }
     bail!(
-        "{} onnxruntime.dll не найден (проверены: {}); иначе укажите путь в настройках",
-        if cuda { "CUDA" } else { "CPU" },
+        "ORT-библиотека не найдена (проверены: {}); иначе укажите путь в настройках",
         candidates
             .iter()
             .map(|(p, _)| p.display().to_string())
@@ -279,16 +237,10 @@ pub fn resolve_ort_dylib_in(root: &Path, s: &GuiSettings) -> Result<(PathBuf, Ve
 /// ORT для запуска: exe-портативные каталоги, затем корень проекта (dev).
 /// `Cargo.toml`/CWD для портативного режима не обязательны.
 pub fn resolve_ort_dylib(s: &GuiSettings) -> Result<(PathBuf, Vec<PathBuf>)> {
-    let cuda = s.device == DeviceChoice::Cuda;
-    let explicit = if cuda {
-        s.ort_gpu_dll.trim()
-    } else {
-        s.ort_cpu_dll.trim()
-    };
+    let explicit = s.ort_cpu_dll.trim();
     if !explicit.is_empty() {
         return resolve_ort_dylib_in(&exe_dir(), s);
     }
-
     let mut roots = vec![exe_dir()];
     if let Some(dev) = find_project_root() {
         if !roots.iter().any(|r| same_path(r, &dev)) {
@@ -297,7 +249,7 @@ pub fn resolve_ort_dylib(s: &GuiSettings) -> Result<(PathBuf, Vec<PathBuf>)> {
     }
     let mut candidates = Vec::new();
     for root in &roots {
-        candidates.extend(ort_candidates(root, cuda));
+        candidates.extend(ort_candidates(root));
     }
     for (dll, prepend) in &candidates {
         if dll.is_file() {
@@ -305,22 +257,21 @@ pub fn resolve_ort_dylib(s: &GuiSettings) -> Result<(PathBuf, Vec<PathBuf>)> {
         }
     }
     bail!(
-        "{} onnxruntime.dll не найден (проверены: {}); положите DLL в {}\\onnxruntime\\{} или укажите путь в настройках",
-        if cuda { "CUDA" } else { "CPU" },
+        "ORT-библиотека не найдена (проверены: {}); положите библиотеку в \
+         {}/onnxruntime/ или укажите путь в настройках",
         candidates
             .iter()
             .map(|(p, _)| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", "),
         exe_dir().display(),
-        if cuda { "cuda" } else { "cpu" }
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{DeviceChoice, GuiSettings, ModelChoice};
+    use crate::settings::{GuiSettings, ModelChoice};
 
     fn tmpdir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -368,35 +319,42 @@ mod tests {
         assert_eq!(base, exe.join("models"));
     }
 
+    /// Автопоиск CPU находит свою библиотеку (dylib на macOS, dll на
+    /// Windows) — без отдельного раздела GPU.
     #[test]
-    fn portable_ort_cpu_and_cuda_are_independent() {
-        let root = tmpdir("portable_ort");
-        let cpu_dir = root.join("onnxruntime").join("cpu");
-        let cuda_dir = root.join("onnxruntime").join("cuda");
+    fn portable_ort_cpu_autosearch() {
+        let root = tmpdir("ort_root");
         if cfg!(windows) {
-            touch(&cpu_dir.join("onnxruntime.dll"));
-            touch(&cuda_dir.join("onnxruntime.dll"));
-            touch(&cuda_dir.join("onnxruntime_providers_cuda.dll"));
+            let cpu_dir = root.join("onnxruntime").join("cpu");
+            std::fs::create_dir_all(&cpu_dir).unwrap();
+            std::fs::write(cpu_dir.join("onnxruntime.dll"), b"dll").unwrap();
         } else {
-            touch(&cpu_dir.join("libonnxruntime.dylib"));
-            // CUDA-раздел на macOS отсутствует: вместо него проверяем что
-            // CPU-автопоиск находит dylib
-            touch(&root.join("onnxruntime").join("libonnxruntime.dylib"));
+            std::fs::create_dir_all(root.join("deps").join("onnxruntime").join("lib")).unwrap();
+            std::fs::write(
+                root.join("deps")
+                    .join("onnxruntime")
+                    .join("lib")
+                    .join("libonnxruntime.dylib"),
+                b"dylib",
+            )
+            .unwrap();
         }
-        let mut s = GuiSettings {
-            device: DeviceChoice::Cpu,
-            ..Default::default()
-        };
+        let s = GuiSettings::default();
         let (dll, prepend) = resolve_ort_dylib_in(&root, &s).unwrap();
         assert!(prepend.is_empty(), "CPU не требует PATH");
         if cfg!(windows) {
-            assert_eq!(dll, cpu_dir.join("onnxruntime.dll"));
-            s.device = DeviceChoice::Cuda;
-            let (dll, prepend) = resolve_ort_dylib_in(&root, &s).unwrap();
-            assert_eq!(dll, cuda_dir.join("onnxruntime.dll"));
-            assert_eq!(prepend, vec![cuda_dir], "providers рядом с CUDA DLL");
+            assert_eq!(
+                dll,
+                root.join("onnxruntime").join("cpu").join("onnxruntime.dll")
+            );
         } else {
-            assert_eq!(dll, cpu_dir.join("libonnxruntime.dylib"));
+            assert_eq!(
+                dll,
+                root.join("deps")
+                    .join("onnxruntime")
+                    .join("lib")
+                    .join("libonnxruntime.dylib")
+            );
         }
     }
 

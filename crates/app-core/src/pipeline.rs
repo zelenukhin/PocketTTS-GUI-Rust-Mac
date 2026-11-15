@@ -537,7 +537,7 @@ pub fn log_path_for(out: &std::path::Path) -> PathBuf {
 /// одно и то же).
 #[derive(Debug, Clone)]
 pub struct ChunkLogMeta {
-    /// Устройство как в CLI ("cpu" / "cuda" / "cuda 1").
+    /// Устройство как в CLI ("cpu").
     pub device: String,
     pub format: String,
     pub preset: String,

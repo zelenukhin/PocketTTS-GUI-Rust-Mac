@@ -11,7 +11,7 @@
 //!    text_conditioner остаются FP32 — INT8-версий этих графов нет).
 //!    Автоматического предпочтения INT8-файлов нет и молчаливого отката
 //!    между точностями нет (отсутствие файла — явная ошибка).
-//! 2. Устройство: `Device::Cpu` / `Device::Cuda` выбирает Execution Providers
+//! 2. Устройство: `Device::Cpu` (Execution Providers: CPU/CoreML на macOS)
 //!    сессии (оригинал — только CPU/XNNPACK).
 //! 3. Детерминированный seed: поле `seed: Option<u64>`; `say_chunk(text, voice,
 //!    chunk_index)` сеет RNG как `seed + chunk_index` (зеркалит
@@ -50,40 +50,10 @@ pub const POCKET_RATE: u32 = 24_000;
 /// Text per call, characters (the author: 120–180; longer pieces fade in volume).
 pub const POCKET_MAX_CHUNK_CHARS: usize = 150;
 
-/// Where the engine runs its graphs. CUDA registers CUDAExecutionProvider with a
-/// CPU fallback for any node the EP cannot place; actual GPU placement must be
-/// verified externally (VRAM/latency), see tools/smoke-cuda.ps1.
-///
-/// `allow_tf32`: TF32 на тензорных ядрах Ampere+ усекает мантиссу FP32 до 10 бит.
-/// Требование проекта — строгий FP32: в обычной сборке (без фичи `diag-tf32`)
-/// билдер **принудительно** передаёт `use_tf32=0`, даже если поле задано как
-/// `true` (изоляция диагностики от пользовательской сборки).
+/// Where the engine runs its graphs (macOS: CPU).
 #[derive(Debug, Clone)]
 pub enum Device {
     Cpu,
-    Cuda { device_id: i32, allow_tf32: bool },
-}
-
-impl Device {
-    /// CUDA со строгим FP32 (use_tf32=0) — единственный пользовательский режим.
-    pub fn cuda(device_id: i32) -> Self {
-        Device::Cuda {
-            device_id,
-            allow_tf32: false,
-        }
-    }
-    /// CUDA с TF32 — доступен ТОЛЬКО в диагностической сборке
-    /// (`--features diag-tf32`); в обычной сборке конструктора нет в API.
-    #[cfg(feature = "diag-tf32")]
-    pub fn cuda_tf32(device_id: i32) -> Self {
-        Device::Cuda {
-            device_id,
-            allow_tf32: true,
-        }
-    }
-    pub fn is_cuda(&self) -> bool {
-        matches!(self, Device::Cuda { .. })
-    }
 }
 
 /// Точность ONNX-графов Pocket (G6.3). Выбор точности не влияет на
@@ -443,7 +413,7 @@ fn piece_of(b: &[u8]) -> Result<(String, f32, u64)> {
 
 // ---- stateful graphs ------------------------------------------------------------------------
 
-// ---- CUDA-P1: инструментирование фаз generate() (только диагностика) --------
+// ---- инструментирование фаз generate() (только диагностика) ------------------
 //
 // SHTORM_PHASE_TIMING=1 — копить наносекунды по фазам кадра и печатать
 // однострочную сводку на say_chunk в stderr. Выключено (None) — нулевая цена:
@@ -547,7 +517,7 @@ impl States {
 
     /// Runs [session] with [inputs] plus the states; the new states are kept, the other
     /// outputs (in graph order) returned as float vectors.
-    /// CUDA-P1: `tim` — накопитель (время session.run, время извлечения выводов).
+    /// `tim` — накопитель (время session.run, время извлечения выводов).
     fn run(
         &mut self,
         session: &mut Session,
@@ -606,98 +576,73 @@ fn f32_tensor(shape: Vec<usize>, data: Vec<f32>) -> Result<DynValue> {
 
 pub(crate) fn session_builder(
     level: ort::session::builder::GraphOptimizationLevel,
-    device: &Device,
     threads: usize,
     stem: &str,
 ) -> Result<ort::session::builder::SessionBuilder> {
-    use ort::ep::{CPU, CUDA};
+    use ort::ep::CPU;
     let mut builder = Session::builder()?
         .with_optimization_level(level)?
         // as teratts: no spinning threads while a pool is idle
         .with_config_entry("session.intra_op.allow_spinning", "0")?
         .with_config_entry("session.inter_op.allow_spinning", "0")?
         .with_intra_threads(threads.max(1))?;
-    builder = match device {
+    builder = {
         // macOS/Apple Silicon: CoreML EP первым (ANE/GPU), CPU — поузловый
         // фолбэк (несовместимые узлы, включая stateful-графы, остаются на
-        // CPU). Отключение — SHTORM_MAC_COREML=0. На других ОС ветка
-        // компилируется в чистый CPU.
-        Device::Cpu => {
-            #[cfg(target_os = "macos")]
-            {
-                // SHTORM_MAC_COREML — включение CoreML EP ПО СПИСККУ графов:
-                //   0|off|false / не задано — выключено (по умолчанию);
-                //   1|on|true|all           — все графы;
-                //   список стемов через запятую (mimi_encoder,
-                //   text_conditioner, flow_lm_main, flow_lm_flow,
-                //   mimi_decoder) — только они.
-                // По умолчанию ВЫКЛЮЧЕНО: замеры на MacBook Air M1 показали,
-                // что совместимые графы (text_conditioner, flow_lm_flow) на
-                // CoreML МЕДЛЕННЕЕ CPU EP (NEON-сборка onnxruntime), а
-                // stateful-графы (flow_lm_main, mimi_decoder, mimi_encoder)
-                // падают «Error computing NN outputs». Ускорение на M1
-                // даёт штатный CPU EP.
-                let enabled = match std::env::var("SHTORM_MAC_COREML") {
-                    Ok(v) => match v.as_str() {
-                        "0" | "off" | "false" | "" => None,
-                        "1" | "on" | "true" | "all" => Some(true),
-                        other => Some(other.split(',').map(str::trim).any(|g| g == stem)),
-                    },
-                    Err(_) => None,
+        // CPU). Отключение — SHTORM_MAC_COREML=0. На других ОС — чистый CPU.
+        #[cfg(target_os = "macos")]
+        {
+            // SHTORM_MAC_COREML — включение CoreML EP ПО СПИСККУ графов:
+            //   0|off|false / не задано — выключено (по умолчанию);
+            //   1|on|true|all           — все графы;
+            //   список стемов через запятую (mimi_encoder,
+            //   text_conditioner, flow_lm_main, flow_lm_flow,
+            //   mimi_decoder) — только они.
+            // По умолчанию ВЫКЛЮЧЕНО: замеры на MacBook Air M1 показали,
+            // что совместимые графы (text_conditioner, flow_lm_flow) на
+            // CoreML МЕДЛЕННЕЕ CPU EP (NEON-сборка onnxruntime), а
+            // stateful-графы (flow_lm_main, mimi_decoder, mimi_encoder)
+            // падают «Error computing NN outputs». Ускорение на M1
+            // даёт штатный CPU EP.
+            let enabled = match std::env::var("SHTORM_MAC_COREML") {
+                Ok(v) => match v.as_str() {
+                    "0" | "off" | "false" | "" => None,
+                    "1" | "on" | "true" | "all" => Some(true),
+                    other => Some(other.split(',').map(str::trim).any(|g| g == stem)),
+                },
+                Err(_) => None,
+            };
+            let coreml_enabled = enabled.unwrap_or(false);
+            if coreml_enabled {
+                use ort::ep::coreml::ModelFormat;
+                use ort::ep::CoreML;
+                // SHTORM_MAC_COREML_FORMAT=mlprogram|neuralnetwork (по
+                // умолчанию neuralnetwork). MLProgram поддерживает больше
+                // операторов (Core ML 5+), NeuralNetwork совместим со
+                // старыми macOS.
+                let fmt = match std::env::var("SHTORM_MAC_COREML_FORMAT")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "mlprogram" | "ml" => ModelFormat::MLProgram,
+                    _ => ModelFormat::NeuralNetwork,
                 };
-                let coreml_enabled = enabled.unwrap_or(false);
-                if coreml_enabled {
-                    use ort::ep::coreml::ModelFormat;
-                    use ort::ep::CoreML;
-                    // SHTORM_MAC_COREML_FORMAT=mlprogram|neuralnetwork (по
-                    // умолчанию neuralnetwork). MLProgram поддерживает больше
-                    // операторов (Core ML 5+), NeuralNetwork совместим со
-                    // старыми macOS.
-                    let fmt = match std::env::var("SHTORM_MAC_COREML_FORMAT")
-                        .unwrap_or_default()
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
-                        "mlprogram" | "ml" => ModelFormat::MLProgram,
-                        _ => ModelFormat::NeuralNetwork,
-                    };
-                    log::info!(
-                        "CoreML EP включён (Apple Silicon, формат {fmt:?}): CoreML -> CPU fallback"
-                    );
-                    builder.with_execution_providers([
-                        CoreML::default().with_model_format(fmt).build(),
-                        CPU::default().build(),
-                    ])?
-                } else {
-                    log::info!("CoreML EP отключён для графа {stem} (SHTORM_MAC_COREML)");
-                    builder.with_execution_providers([CPU::default().build()])?
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
+                log::info!(
+                    "CoreML EP включён (Apple Silicon, формат {fmt:?}): CoreML -> CPU fallback"
+                );
+                builder.with_execution_providers([
+                    CoreML::default().with_model_format(fmt).build(),
+                    CPU::default().build(),
+                ])?
+            } else {
+                log::info!("CoreML EP отключён для графа {stem} (SHTORM_MAC_COREML)");
                 builder.with_execution_providers([CPU::default().build()])?
             }
         }
-        Device::Cuda {
-            device_id,
-            allow_tf32,
-        } => {
-            // CUDA EP first, CPU as the per-node fallback (ORT semantics).
-            // use_tf32=0 в ОБЫЧНОЙ сборке — безусловно: флаги diag-tf32 нет →
-            // cfg!() даёт false и allow_tf32 игнорируется. Дефолт провайдера
-            // TF32=ON (доказано ep_probe), поэтому опция передаётся всегда.
-            let allow_tf32 = if cfg!(feature = "diag-tf32") {
-                *allow_tf32
-            } else {
-                false
-            };
-            builder.with_execution_providers([
-                CUDA::default()
-                    .with_device_id(*device_id)
-                    .with_tf32(allow_tf32)
-                    .build(),
-                CPU::default().build(),
-            ])?
+        #[cfg(not(target_os = "macos"))]
+        {
+            builder.with_execution_providers([CPU::default().build()])?
         }
     };
     Ok(builder)
@@ -712,12 +657,6 @@ pub struct Pocket {
     flow: Session,
     decoder: Session,
     main_states: States,
-    /// CUDA-P2A: GPU-резидентные состояния main через I/O Binding — обычный
-    /// путь для `Device::Cuda` (отключается `SHTORM_CUDA_IO_BINDING=0`).
-    /// Поле уничтожается после `main` (порядок объявления), но это
-    /// безопасно: `IoBinding` держит `Arc<SharedSessionInner>` и
-    /// refcounted `OrtValue` состояний (аудит P2A.1).
-    main_io: Option<crate::io_states::IoStates>,
     decoder_states: States,
     bpe: Bpe,
     voices: HashMap<String, (std::time::SystemTime, Array3<f32>)>,
@@ -808,7 +747,6 @@ impl Pocket {
             // no optimised copy on disk (the main graph alone is 300 MB)
             let mut builder = session_builder(
                 ort::session::builder::GraphOptimizationLevel::Level3,
-                &opts.device,
                 opts.threads,
                 stem,
             )?;
@@ -835,43 +773,6 @@ impl Pocket {
         );
         let main_states = States::of(&main)?;
         let decoder_states = States::of(&decoder)?;
-        // CUDA-P2A.1: I/O Binding — обычный путь для CUDA. Диагностический
-        // переключатель SHTORM_CUDA_IO_BINDING=0|off|false принудительно
-        // возвращает старый путь; явное включение на CPU — ошибка (CPU-путь
-        // не меняется, тихого fallback нет).
-        let io_choice = crate::io_states::io_binding_choice()
-            .context("CUDA-P2A: разбор SHTORM_CUDA_IO_BINDING")?;
-        let cuda = opts.device.is_cuda();
-        let io_binding = match (io_choice, cuda) {
-            (crate::io_states::IoBindingChoice::Off, _) => false,
-            (crate::io_states::IoBindingChoice::Auto, cuda) => cuda,
-            (crate::io_states::IoBindingChoice::On, true) => true,
-            (crate::io_states::IoBindingChoice::On, false) => anyhow::bail!(
-                "SHTORM_CUDA_IO_BINDING=1 requires a CUDA device; \
-                 the I/O binding path has no CPU variant"
-            ),
-        };
-        let main_io = if io_binding {
-            let Device::Cuda { device_id, .. } = &opts.device else {
-                unreachable!("io binding is enabled only for CUDA")
-            };
-            Some(
-                crate::io_states::IoStates::new(
-                    &main,
-                    &crate::io_states::cuda_state_memory(*device_id)?,
-                    &crate::io_states::cpu_output_memory()?,
-                )
-                .context("CUDA-P2A: initialize I/O binding for flow_lm_main")?,
-            )
-        } else {
-            if cuda && io_choice == crate::io_states::IoBindingChoice::Off {
-                log::info!(
-                    "CUDA-P2A: I/O binding disabled by SHTORM_CUDA_IO_BINDING; \
-                     using the legacy CUDA path"
-                );
-            }
-            None
-        };
         let bpe = Bpe::load(&dir.join("tokenizer.model"))?;
         let rng = match opts.seed {
             Some(s) => rand::rngs::StdRng::seed_from_u64(s),
@@ -884,7 +785,6 @@ impl Pocket {
             flow,
             decoder,
             main_states,
-            main_io,
             decoder_states,
             bpe,
             voices: HashMap::new(),
@@ -1052,31 +952,20 @@ impl Pocket {
         policy.resolve_for(words)
     }
 
-    /// Сброс состояний main перед чанком/повтором anti-repeat: обычный путь
-    /// пересоздаёт нулевые CPU-тензоры, CUDA-P2A — помечает GPU-состояния
-    /// нулевыми (одна H2D-копия нулей на следующий прогон, не на кадр).
+    /// Сброс состояний main перед чанком/повтором anti-repeat: пересоздаются
+    /// нулевые CPU-тензоры.
     fn main_reset(&mut self) -> Result<()> {
-        match &mut self.main_io {
-            Some(io) => {
-                io.reset();
-                Ok(())
-            }
-            None => self.main_states.reset(),
-        }
+        self.main_states.reset()
     }
 
-    /// Один прогон main: обычный `States::run` (CPU↔GPU per frame) или
-    /// экспериментальный I/O Binding с GPU-резидентными состояниями.
-    /// Возвращает не-stateful выходы в порядке графа (conditioning, eos_logit).
+    /// Один прогон main. Возвращает не-stateful выходы в порядке графа
+    /// (conditioning, eos_logit).
     fn main_run(
         &mut self,
         inputs: Vec<(String, DynValue)>,
         tim: Option<(&mut u64, &mut u64)>,
     ) -> Result<Vec<Vec<f32>>> {
-        match &mut self.main_io {
-            Some(io) => io.run(&mut self.main, inputs, tim),
-            None => self.main_states.run(&mut self.main, inputs, tim),
-        }
+        self.main_states.run(&mut self.main, inputs, tim)
     }
 
     /// Speech for [text] (stress as U+0301) in the voice of the recording [voice], 24 kHz.
@@ -1220,7 +1109,7 @@ impl Pocket {
     }
 
     /// The latent frames of one try, at most [cap]; true if the model ended the speech itself.
-    /// CUDA-P1: `tim` — опциональный накопитель фаз (см. [PhaseTimers]).
+    /// `tim` — опциональный накопитель фаз (см. [PhaseTimers]).
     fn generate(
         &mut self,
         voice: &Array3<f32>,
@@ -1670,12 +1559,6 @@ mod tests {
 #[cfg(test)]
 mod real_model {
     use super::*;
-    use std::sync::Mutex;
-
-    /// CUDA-тесты P2A.1 меняют процессную переменную SHTORM_CUDA_IO_BINDING;
-    /// остальные real_model-тесты сериализуются тем же мьютексом, чтобы даже
-    /// широкий `--ignored` прогон не наблюдал чужой режим.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn dir() -> Option<PathBuf> {
         let d = std::env::var("SHTORM_DIR").ok()?;
@@ -1683,282 +1566,9 @@ mod real_model {
         p.join("flow_lm_main.onnx").exists().then_some(p)
     }
 
-    fn cuda_dir() -> Option<PathBuf> {
-        if std::env::var("SHTORM_TEST_CUDA").as_deref() != Ok("1") {
-            return None;
-        }
-        dir()
-    }
-
-    fn voice(dir: &Path) -> String {
-        std::env::var("VOICE").unwrap_or_else(|_| format!("{}/alba.wav", dir.display()))
-    }
-
-    /// Восстанавливает переменную окружения при выходе из области (включая
-    /// панику): общий режим процесса не должен утекать в другие тесты.
-    struct EnvGuard {
-        key: &'static str,
-        old: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let old = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self { key, old }
-        }
-
-        fn unset(key: &'static str) -> Self {
-            let old = std::env::var(key).ok();
-            std::env::remove_var(key);
-            Self { key, old }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.old {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
-    fn cuda_load(dir: &Path, threads: usize) -> Pocket {
-        Pocket::load(
-            dir,
-            &LoadOptions {
-                device: Device::cuda(0),
-                threads,
-                seed: Some(42),
-                precision: ModelPrecision::Fp32,
-                profile_dir: None,
-            },
-        )
-        .expect("CUDA Pocket::load")
-    }
-
-    fn words(audio: &[f32]) -> Vec<u32> {
-        audio.iter().map(|x| x.to_bits()).collect()
-    }
-
-    /// Суммарная занятая VRAM (МБ). Per-process used_memory на WDDM отдаёт
-    /// `[N/A]`, поэтому мерим суммарно, как монитор CUDA-P2A; процесс без
-    /// сессий не добавляет памяти, а загрузка моделей даёт устойчивую дельту
-    /// ~1.4 ГиБ — этого достаточно для проверки освобождения.
-    fn vram_used_mb() -> Option<u64> {
-        let out = std::process::Command::new("nvidia-smi")
-            .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.lines().next()?.trim().parse::<u64>().ok()
-    }
-
-    /// P2A.1: несколько последовательных чанков одним Pocket, принудительный
-    /// anti-repeat retry и побитовое равенство старого/нового CUDA-путей.
-    /// SHTORM_TEST_CUDA=1 SHTORM_DIR=… ORT_DYLIB_PATH=… PATH=…deps/portable… \
-    ///   cargo test --release -p shtorm-engine --lib \
-    ///   cuda_io_binding_parity_across_chunks_and_retry -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn cuda_io_binding_parity_across_chunks_and_retry() {
-        let Some(d) = cuda_dir() else { return };
-        let _lock = ENV_LOCK.lock().unwrap();
-        let voice = voice(&d);
-        let texts = [
-            "Стре\u{301}лки часо\u{301}в показывали по\u{301}лночь.",
-            "Ну? Хорошо\u{301}.",
-            "Мо\u{301}жет быть, да.",
-        ];
-
-        let timed = |label: &str, f: &mut dyn FnMut() -> Vec<Vec<f32>>| {
-            let t = std::time::Instant::now();
-            let got = f();
-            eprintln!(
-                "[{label}] {} чанков, {:.2} с, {:.0} сэмплов",
-                got.len(),
-                t.elapsed().as_secs_f32(),
-                got.iter().map(|a| a.len()).sum::<usize>() as f32 / POCKET_RATE as f32
-            );
-            got
-        };
-
-        // 1) Три чанка подряд одним Pocket: старый путь vs I/O Binding.
-        let legacy = {
-            let _g = EnvGuard::set("SHTORM_CUDA_IO_BINDING", "0");
-            let mut p = cuda_load(&d, 4);
-            timed("legacy/chunks", &mut || {
-                texts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| p.say_chunk(t, &voice, i as u64).expect("legacy say").speech)
-                    .collect()
-            })
-        };
-        let binding = {
-            let _g = EnvGuard::set("SHTORM_CUDA_IO_BINDING", "1");
-            let mut p = cuda_load(&d, 4);
-            timed("binding/chunks", &mut || {
-                texts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        p.say_chunk(t, &voice, i as u64)
-                            .expect("binding say")
-                            .speech
-                    })
-                    .collect()
-            })
-        };
-        assert_eq!(legacy.len(), binding.len());
-        for (i, (a, b)) in legacy.iter().zip(&binding).enumerate() {
-            assert_eq!(
-                words(a),
-                words(b),
-                "чанк {i}: старый и новый CUDA-пути разошлись"
-            );
-        }
-
-        // 2) Anti-repeat retry: порог 100 никогда не пересекается — после
-        // первой попытки generate() делает reset() и говорит заново.
-        let retry_text =
-            "Четв\u{301}ёртая попытка проверяет сброс состоя\u{301}ний между повторами.";
-        let one_run = |flag: Option<&str>, anti_repeat: bool| {
-            let _g = match flag {
-                Some(v) => EnvGuard::set("SHTORM_CUDA_IO_BINDING", v),
-                None => EnvGuard::unset("SHTORM_CUDA_IO_BINDING"),
-            };
-            let mut p = cuda_load(&d, 4);
-            p.eos_threshold = 100.0; // EOS не срабатывает — обе попытки выполняются
-            p.anti_repeat = anti_repeat;
-            p.say_chunk(retry_text, &voice, 9).expect("retry say")
-        };
-        // ( SaidChunk → речь: ниже сравниваются длительности и побитовый паритет )
-        let legacy_retry = one_run(Some("0"), true);
-        let binding_retry = one_run(Some("1"), true);
-        let single_attempt = one_run(Some("0"), false);
-        eprintln!(
-            "[retry] legacy {} сэмплов, binding {} сэмплов, без повтора {} сэмплов",
-            legacy_retry.speech.len(),
-            binding_retry.speech.len(),
-            single_attempt.speech.len()
-        );
-        assert_eq!(
-            words(&legacy_retry.speech),
-            words(&binding_retry.speech),
-            "anti-repeat retry: старый и новый пути разошлись"
-        );
-        assert!(
-            legacy_retry.speech.len() > single_attempt.speech.len(),
-            "вторая попытка не сработала: {} <= {}",
-            legacy_retry.speech.len(),
-            single_attempt.speech.len()
-        );
-    }
-
-    /// P2A.1: многократное создание/синтез/уничтожение Pocket на CUDA не
-    /// накапливает VRAM. SHTORM_TEST_CUDA=1 SHTORM_DIR=… ORT_DYLIB_PATH=… \
-    ///   PATH=…deps/portable… cargo test --release -p shtorm-engine --lib \
-    ///   cuda_repeated_load_say_drop_releases_vram -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn cuda_repeated_load_say_drop_releases_vram() {
-        let Some(d) = cuda_dir() else { return };
-        let _lock = ENV_LOCK.lock().unwrap();
-        let voice = voice(&d);
-        let Some(base) = vram_used_mb() else {
-            eprintln!("[vram] nvidia-smi недоступен — проверка пропущена");
-            return;
-        };
-
-        let mut settled = Vec::new();
-        for cycle in 0..4 {
-            let mut p = cuda_load(&d, 4);
-            let audio = p
-                .say_chunk("Ну? Хорошо\u{301}.", &voice, cycle)
-                .expect("say")
-                .speech;
-            assert!(!audio.is_empty());
-            let peak = vram_used_mb().expect("nvidia-smi во время сессии");
-            assert!(
-                peak >= base + 600,
-                "цикл {cycle}: модели не появились в VRAM ({peak} МБ против base {base} МБ)"
-            );
-
-            drop(p);
-            let mut after = peak;
-            for _ in 0..40 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                after = vram_used_mb().expect("nvidia-smi после drop");
-                if after <= base + 128 {
-                    break;
-                }
-            }
-            eprintln!("[vram] цикл {cycle}: base {base} МБ, пик {peak} МБ, после drop {after} МБ");
-            assert!(
-                after <= base + 256,
-                "цикл {cycle}: VRAM не освобождена после drop: {after} МБ (base {base} МБ)"
-            );
-            settled.push(after);
-        }
-        assert!(
-            settled[3] <= settled[0] + 128,
-            "VRAM растёт от цикла к циклу: {settled:?}"
-        );
-    }
-
-    /// P2A.1: два CUDA-воркера (два Pocket одновременно) дают те же биты,
-    /// что и последовательный синтез одним экземпляром.
-    /// SHTORM_TEST_CUDA=1 SHTORM_DIR=… ORT_DYLIB_PATH=… PATH=…deps/portable… \
-    ///   cargo test --release -p shtorm-engine --lib \
-    ///   cuda_two_concurrent_pockets_match_single -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn cuda_two_concurrent_pockets_match_single() {
-        let Some(d) = cuda_dir() else { return };
-        let _lock = ENV_LOCK.lock().unwrap();
-        let voice = voice(&d);
-        let texts = ["Ну? Хорошо\u{301}.", "Мо\u{301}жет быть, да."];
-
-        let sequential = {
-            let mut p = cuda_load(&d, 4);
-            texts
-                .iter()
-                .enumerate()
-                .map(|(i, t)| p.say_chunk(t, &voice, i as u64).expect("sequential"))
-                .collect::<Vec<_>>()
-        };
-
-        let mut a = cuda_load(&d, 4);
-        let mut b = cuda_load(&d, 4);
-        let va = voice.clone();
-        let vb = voice.clone();
-        let h1 = std::thread::spawn(move || a.say_chunk(texts[0], &va, 0).expect("worker 0"));
-        let h2 = std::thread::spawn(move || b.say_chunk(texts[1], &vb, 1).expect("worker 1"));
-        let concurrent = vec![h1.join().unwrap(), h2.join().unwrap()];
-
-        for (i, (seq, conc)) in sequential.iter().zip(&concurrent).enumerate() {
-            assert_eq!(
-                words(&seq.speech),
-                words(&conc.speech),
-                "чанк {i}: два одновременных CUDA-воркера дали другой результат"
-            );
-        }
-        eprintln!(
-            "[concurrent] 2 воркера == 1 воркер, {} сэмплов",
-            concurrent.iter().map(|a| a.speech.len()).sum::<usize>()
-        );
-    }
-
-    /// SHTORM_DIR=… ORT_DYLIB_PATH=… cargo test -p shtorm-engine --lib speaks -- --ignored --nocapture
     #[test]
     #[ignore]
     fn speaks() {
-        let _lock = ENV_LOCK.lock().unwrap();
         let Some(d) = dir() else { return };
         let mut p = Pocket::load(
             &d,
@@ -1987,7 +1597,6 @@ mod real_model {
     #[test]
     #[ignore]
     fn deterministic() {
-        let _lock = ENV_LOCK.lock().unwrap();
         let Some(d) = dir() else { return };
         let voice = std::env::var("VOICE").unwrap_or_else(|_| format!("{}/alba.wav", d.display()));
         let text = "Стре\u{301}лки часо\u{301}в показывали по\u{301}лночь.";

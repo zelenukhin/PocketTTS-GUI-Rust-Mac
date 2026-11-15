@@ -13,8 +13,8 @@ use std::sync::Arc;
 use crate::batch::FileStatus;
 use crate::job::{JobEvent, JobPhase, JobStatus};
 use crate::settings::{
-    load_settings, save_settings, settings_path, DeviceChoice, GuiSettings, ModelChoice,
-    OutputFormatChoice, LEGACY_SETTINGS_FILE,
+    load_settings, save_settings, settings_path, GuiSettings, ModelChoice, OutputFormatChoice,
+    LEGACY_SETTINGS_FILE,
 };
 
 /// Клик по заголовку свёртки переворачивает ПОЛЕ настроек: состояние хранится
@@ -638,7 +638,7 @@ impl ShtormApp {
     ///
     /// Порядок при живом задании сохранён от G2: отмена → удержание окна
     /// (CancelClose) → завершение потока → автосохранение → Close. Отмена
-    /// не блокирует UI-поток (нет ожидания CUDA/IPC — только флаг и дренаж
+    /// не блокирует UI-поток (нет ожидания IPC — только флаг и дренаж
     /// событий в poll_job).
     fn handle_close_flow(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
@@ -964,7 +964,6 @@ impl ShtormApp {
         )
         .open(Some(s.model_open))
         .show(ui, |ui| {
-            let is_cuda = s.device == DeviceChoice::Cuda;
             let int8 = s.model.precision() == shtorm_engine::ModelPrecision::Int8;
             let model_note = crate::job::resolve_model_dir(s)
                 .map(|d| d.display().to_string())
@@ -1004,38 +1003,16 @@ impl ShtormApp {
                 );
             }
             hint(ui, format!("модель: {model_note}"));
-            ui.horizontal(|ui| {
-                label_cell(ui, "Устройство:");
-                let selected = match s.device {
-                    DeviceChoice::Cpu => "CPU",
-                    DeviceChoice::Cuda => "CUDA",
-                };
-                egui::ComboBox::from_id_salt("device")
-                    .width(110.0)
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.device, DeviceChoice::Cpu, "CPU");
-                        ui.selectable_value(&mut s.device, DeviceChoice::Cuda, "CUDA");
-                    });
-                if is_cuda {
-                    ui.add(
-                        egui::DragValue::new(&mut s.device_id)
-                            .range(0..=8)
-                            .prefix("GPU "),
-                    );
-                }
-            });
-            let dll = if is_cuda {
-                &mut s.ort_gpu_dll
-            } else {
-                &mut s.ort_cpu_dll
-            };
-            path_row(ui, "onnxruntime.dll:", dll, || {
-                rfd::FileDialog::new()
-                    .set_title("onnxruntime.dll")
-                    .add_filter("DLL", &["dll"])
-                    .pick_file()
-            });
+            path_row(
+                ui,
+                "Библиотека ORT (dylib/dll):",
+                &mut s.ort_cpu_dll,
+                || {
+                    rfd::FileDialog::new()
+                        .set_title("onnxruntime dylib/dll")
+                        .pick_file()
+                },
+            );
             hint(ui, "(пусто = авто из deps проекта)");
             if int8 {
                 hint(
@@ -1043,18 +1020,6 @@ impl ShtormApp {
                     "INT8: 3 квантованных графа (flow_lm_main, flow_lm_flow, \
                      mimi_decoder) + 2 FP32 (mimi_encoder, text_conditioner).",
                 );
-                if is_cuda {
-                    // G6.3: квантованные узлы CUDA EP не поддерживает — они
-                    // идут на CPU с покадровыми копиями; предупреждение без
-                    // блокировки и смены выбора.
-                    hint_colored(
-                        ui,
-                        "CUDA + INT8: работает, но замеренно ~2.7× медленнее \
-                         FP32 (квантованные узлы выполняются на CPU); для INT8 \
-                         рекомендован CPU. Выбор не меняется автоматически.",
-                        caution_color(ui),
-                    );
-                }
             }
         });
         header_clicked(&resp, &mut s.model_open);
@@ -1277,7 +1242,7 @@ impl ShtormApp {
                     );
                     // G6.7: ОДИН универсальный блок параллельной обработки для
                     // обоих режимов (одиночный TXT и каталог) и обоих устройств
-                    // (CPU/CUDA): P/W/C/T, пресеты «Оптимальный»/«Производительный»,
+                    //: P/W/C/T, пресеты «Оптимальный»/«Производительный»,
                     // ручное состояние «Свой». Старые «Воркеров вручную» и
                     // дубль «Потоков ORT» одиночного режима удалены (ТЗ G6.7 §7).
                     parallel_processing_block(ui, s);
@@ -1536,14 +1501,6 @@ fn warn_color(ui: &egui::Ui) -> egui::Color32 {
     }
 }
 
-fn caution_color(ui: &egui::Ui) -> egui::Color32 {
-    if ui.visuals().dark_mode {
-        egui::Color32::from_rgb(245, 185, 90)
-    } else {
-        egui::Color32::from_rgb(145, 85, 0)
-    }
-}
-
 /// Две колонки только при фактической ширине, достаточной для двух
 /// колонок минимального содержимого (не по разрешению монитора).
 fn uses_two_columns(available_width: f32) -> bool {
@@ -1589,11 +1546,6 @@ fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
         )
         .wrap(),
     );
-}
-
-fn hint_colored(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
-    let text = soft_wrap_paths(&text.into());
-    ui.add(egui::Label::new(egui::RichText::new(text).small().color(color)).wrap());
 }
 
 /// Мягкие точки переноса для длинных путей: невидимый U+200B после
@@ -1657,17 +1609,13 @@ fn combo_row(
 /// строки, поэтому длинный путь не выталкивает кнопку за пределы окна.
 const BROWSE_BUTTON_WIDTH: f32 = 92.0;
 
-/// G6.6: универсальный блок «Параллельная обработка» для каталога.
-/// Одинаковые поля/порядок/пресеты для CPU и CUDA; устройства отличаются
-/// только диапазонами (parallel_limits) и оценкой ресурсов. Кнопки пресетов
+/// G6.6: блок «Параллельная обработка» для каталога. Кнопки пресетов
 /// задают ПОЛНУЮ конфигурацию (адаптация под CPU/RAM текущей машины);
-/// ручная правка любого поля переводит профиль в «Свой». Конфигурации CPU и
-/// CUDA хранятся независимо (parallel_cpu / parallel_cuda).
+/// ручная правка любого поля переводит профиль в «Свой».
 fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
     use crate::settings::{parallel_limits, ParallelProfile, ParallelSettings};
 
-    let device = s.device;
-    let (pmax, wmax) = parallel_limits(device);
+    let (pmax, wmax) = parallel_limits();
     let mut cfg = s.parallel_config();
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1676,7 +1624,7 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
 
     // правка поля: профиль → «Свой», значения зажимаются, F ≤ P×W
     let edited = |cfg: &mut ParallelSettings| {
-        cfg.clamp_for_device(device);
+        cfg.clamp();
         cfg.profile = ParallelProfile::Custom;
     };
 
@@ -1697,14 +1645,14 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
             ui.label("Профиль:");
             let optimal = ui
                 .button("Оптимальный")
-                .on_hover_text("Баланс скорости, RAM/VRAM и времени первого результата");
+                .on_hover_text("Баланс скорости, RAM и времени первого результата");
             let productive = ui
                 .button("Производительный")
                 .on_hover_text("Приоритет общей скорости пакетной обработки (больше ресурсов)");
             if optimal.clicked() {
-                cfg = ParallelSettings::preset_optimal(device, logical, precision);
+                cfg = ParallelSettings::preset_optimal(logical, precision);
             } else if productive.clicked() {
-                cfg = ParallelSettings::preset_productive(device, logical, precision);
+                cfg = ParallelSettings::preset_productive(logical, precision);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 secondary_label(ui, format!("Режим: {}", cfg.profile.label()));
@@ -1792,31 +1740,19 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
             edited(&mut cfg);
         }
         // компактная конфигурация + оценка ресурсов по ПЛАНИРУЕМЫМ к
-        // загрузке Pocket (P=1 → min(W,C); P>1 → P×W) — G6.7.1. VRAM —
-        // единая формула префлайта (settings::vram_need_mb, МБ); перевод
-        // MB → GB выполняется ровно один раз, здесь
+        // загрузке Pocket (P=1 → min(W,C); P>1 → P×W) — G6.7.1;
+        // перевод MB → GB выполняется ровно один раз, здесь
         ui.horizontal(|ui| {
             secondary_label(ui, cfg.summary_line());
             let pockets = cfg.planned_pockets();
-            match device {
-                DeviceChoice::Cuda => {
-                    let need_mb = crate::settings::vram_need_mb(pockets, cfg.processes > 1);
-                    secondary_label(
-                        ui,
-                        format!("· ~{:.1} ГБ VRAM (оценка)", need_mb as f64 / 1000.0),
-                    );
-                }
-                DeviceChoice::Cpu => {
-                    let per = match precision {
-                        shtorm_engine::ModelPrecision::Fp32 => 1.1,
-                        shtorm_engine::ModelPrecision::Int8 => 0.7,
-                    };
-                    secondary_label(
-                        ui,
-                        format!("· ~{:.1} ГБ RAM (приблизительно)", pockets as f64 * per),
-                    );
-                }
-            }
+            let per = match precision {
+                shtorm_engine::ModelPrecision::Fp32 => 1.1,
+                shtorm_engine::ModelPrecision::Int8 => 0.7,
+            };
+            secondary_label(
+                ui,
+                format!("· ~{:.1} ГБ RAM (приблизительно)", pockets as f64 * per),
+            );
         })
         .response
         .on_hover_text(
@@ -1832,7 +1768,7 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
         }
     });
     // запись обратно в независимую конфигурацию устройства
-    s.set_parallel_config(device, cfg);
+    s.set_parallel_config(cfg);
 }
 
 /// Ширины (поле, кнопка) для строки пути: сумма + отступ не превышает
@@ -2774,7 +2710,7 @@ mod tests {
         apply_file_done(&mut app, 2, 4, FileStatus::Skipped);
         // пул не запустился — оставшиеся кандидаты честно Failed
         app.apply_event(crate::job::JobEvent::Log(
-            "ВНИМАНИЕ: пул не запущен: воркер 0: CUDA OOM".into(),
+            "ВНИМАНИЕ: пул не запущен: воркер 0: нет памяти".into(),
         ));
         apply_file_done(&mut app, 3, 4, FileStatus::Failed);
         apply_file_done(&mut app, 4, 4, FileStatus::Failed);
@@ -3113,7 +3049,7 @@ mod tests {
     }
 
     /// A1/A2/A3 (ядро): закрытие без задания сохраняет изменённые настройки
-    /// (модель/устройство/пакетный CUDA/тема/свёртки/неизвестные ключи),
+    /// (модель/параллельная обработка/тема/свёртки/неизвестные ключи),
     /// повторная загрузка возвращает их.
     #[test]
     fn close_autosaves_changed_settings_and_reload_restores() {
@@ -3122,13 +3058,12 @@ mod tests {
         assert_eq!(app.settings_load, crate::app::SettingsLoadState::FirstRun);
         app.settings.temperature = 0.65;
         app.settings.model = ModelChoice::Fast;
-        app.settings.device = DeviceChoice::Cuda;
-        app.settings.parallel_cuda = crate::settings::ParallelSettings {
+        app.settings.parallel_cpu = crate::settings::ParallelSettings {
             profile: crate::settings::ParallelProfile::Productive,
-            processes: 2,
-            workers_per_process: 2,
+            processes: 1,
+            workers_per_process: 4,
             max_concurrent_chunks: 4,
-            ort_threads: 4,
+            ort_threads: 1,
         };
         app.settings.theme_dark = false;
         app.settings.pauses_open = false;
@@ -3145,10 +3080,9 @@ mod tests {
         let reloaded = load_settings(&conf).unwrap();
         assert_eq!(reloaded.temperature, 0.65);
         assert_eq!(reloaded.model, ModelChoice::Fast);
-        assert_eq!(reloaded.device, DeviceChoice::Cuda);
         assert_eq!(
-            reloaded.parallel_cuda, app.settings.parallel_cuda,
-            "A2: производительная конфигурация CUDA сохраняется"
+            reloaded.parallel_cpu, app.settings.parallel_cpu,
+            "A2: производительная конфигурация сохраняется"
         );
         assert!(!reloaded.theme_dark, "A3: тема сохраняется");
         assert!(!reloaded.pauses_open, "A3: свёртки сохраняются");
@@ -3268,7 +3202,6 @@ mod tests {
         let (conf, legacy) = migration_sandbox("mig_ok");
         let legacy_json = r#"{
             "model": "SlowInt8",
-            "device": "Cuda",
             "temperature": 0.45,
             "theme_dark": false,
             "future_key": {"nested": [1, 2]}
@@ -3279,7 +3212,6 @@ mod tests {
         let mut app = ShtormApp::with_conf_path(conf.clone());
         assert_eq!(app.settings_load, crate::app::SettingsLoadState::Loaded);
         assert_eq!(app.settings.model, ModelChoice::SlowInt8);
-        assert_eq!(app.settings.device, DeviceChoice::Cuda);
         assert!(app.settings.extra.contains_key("future_key"));
         assert!(app.load_note.contains("перенесены"), "{}", app.load_note);
 

@@ -1,8 +1,8 @@
-//! graph_meta — диагностика CUDA-P2A: печатает имена, типы и формы входов/выходов
+//! graph_meta — печать имён, типов и форм входов/выходов графов
 //! ONNX-графов (main/flow/decoder), чтобы сверить state_* ↔ out_state_* по
 //! действительным метаданным сессии, а не по позиции в списке.
 //!
-//! Запуск (CUDA-сессия, как в движке):
+//! Запуск (CPU-сессия, как в движке):
 //!   ORT_DYLIB_PATH=... SHTORM_GRAPH_META=out/p2a/meta.txt \
 //!     cargo run --release -p shtorm-engine --example graph_meta -- <model_dir> [--cpu]
 //!
@@ -31,7 +31,6 @@ fn main() -> Result<()> {
         args.next()
             .context("usage: graph_meta <model_dir> [--cpu]")?,
     );
-    let cpu = args.any(|a| a == "--cpu");
     let graphs = [
         "mimi_encoder",
         "text_conditioner",
@@ -64,20 +63,13 @@ fn main() -> Result<()> {
         Err(_) => Box::new(std::io::stdout()),
     };
 
-    use ort::ep::{CPU, CUDA};
+    use ort::ep::CPU;
     for name in graphs {
         let path = dir.join(format!("{name}.onnx"));
         let mut builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(4)?;
-        builder = if cpu {
-            builder.with_execution_providers([CPU::default().build()])?
-        } else {
-            builder.with_execution_providers([
-                CUDA::default().with_device_id(0).with_tf32(false).build(),
-                CPU::default().build(),
-            ])?
-        };
+        builder = builder.with_execution_providers([CPU::default().build()])?;
         let session = builder
             .commit_from_file(&path)
             .with_context(|| format!("load {}", path.display()))?;
