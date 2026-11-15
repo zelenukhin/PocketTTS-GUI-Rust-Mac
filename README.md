@@ -1,9 +1,9 @@
 # PocketTTS-GUI-Rust
 
 Нативное (Rust) приложение для macOS (Apple Silicon): движок Shtorm
-PocketTTS RU (ONNX) + GUI для синтеза аудиокниг. FP32 **и INT8**, CPU
-(CoreML EP — опционально), без Python/PyTorch в рантайме. Windows-версия
-(включая CUDA) — отдельная ветка репозитория.
+PocketTTS RU (ONNX) + GUI для синтеза аудиокниг. FP32 **и INT8**, только
+CPU, без Python/PyTorch в рантайме. Windows-версия (включая CUDA) —
+отдельная ветка репозитория.
 
 ## Модели
 
