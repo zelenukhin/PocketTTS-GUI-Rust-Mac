@@ -26,7 +26,7 @@ mv deps/onnxruntime-osx-arm64-1.23.2 deps/onnxruntime
 
 ```bash
 cargo build --release -p pockettts-gui-rust   # GUI: target/release/PocketTTS-GUI-Rust
-cargo test --workspace                        # 268 тестов, все зелёные
+cargo test --workspace                        # 309 тестов, все зелёные (2026-11-15)
 ```
 
 ## Ускорение на M1
@@ -78,4 +78,21 @@ SHTORM_MAC_COREML_FORMAT=mlprogram   # формат компиляции (экс
 ## Известные ограничения
 
 - `--device cuda` на macOS недоступен (нет CUDA EP в macOS-сборке ort).
-- mp3/opus требуют `ffmpeg` в PATH.
+- dev-запуск из `target/release`: mp3/opus требуют `ffmpeg` в PATH
+  (в готовом .app используется встроенный ffmpeg, см. ниже).
+
+## Готовый .app bundle (автономная поставка)
+
+Помимо dev-запуска из `target/release`, проект собирается в автономный
+`PocketTTS-GUI-Rust.app` (модели + ONNX Runtime + статический FFmpeg
+внутри, настройки в `~/Library/Application Support`, результаты по
+умолчанию в `~/Documents/PocketTTS-GUI-Rust/Output`, ad-hoc подпись без
+Developer ID):
+
+```bash
+./tools/fetch-ffmpeg-prebuilt.sh   # один раз: закреплённый статический ffmpeg
+./tools/build-app-bundle.sh        # dist/PocketTTS-GUI-Rust.app + ZIP
+```
+
+Подробности: `docs/MACOS_APP_BUNDLE.md`, инструкция первого запуска —
+`INSTALL_MACOS.md`.

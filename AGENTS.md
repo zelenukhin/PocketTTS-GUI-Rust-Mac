@@ -1,19 +1,31 @@
 # AGENTS.md — постоянные инструкции для агентов ZCode в этом проекте
 
-Проект: приложение **PocketTTS-GUI-Rust** (полное переименование из
-ShtormTTS — G6.5) — нативный Windows x64
-GUI для Pocket-TTS на Rust; репозиторий —
-`C:\PocketTTS-GUI-Rust\ShtormTTS-Windows` (каталог пока носит прежнее имя —
-см. план миграции в HANDOFF.md, G6.5). Оперативное состояние — **HANDOFF.md**
+Проект: приложение **PocketTTS-GUI-Rust** — нативный **macOS (Apple
+Silicon)** GUI для Pocket-TTS на Rust. Корень репозитория —
+`/Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac` (ветка `master`). Проект —
+macOS-порт исходной Windows-версии; Windows/CUDA-история (этапы A*, G*,
+CUDA-P*) — в `docs/HISTORY_WINDOWS.md` и upstream-репозитории
+`zelenukhin/PocketTTS-GUI-Rust`; к текущей сборке она не относится, CUDA из
+macOS-кода удалена (198ac30). Оперативное состояние — **HANDOFF.md**
 (читать первым). Этот файл — только постоянные правила.
 
 ## Назначение проекта
 
-- Нативный Windows x64 GUI для Pocket-TTS (порт Python `pocket-tts_gui.py`).
-- Модели: **Shtorm-PocketTTS-RU v2 fast/slow** (ONNX, каталог
-  `C:\Users\<user>\Downloads\pocket_tts_android\build\onnx\ru-v2-fast|slow`).
-- ONNX Runtime (`ort` 2.0.0-rc.11, load-dynamic, `ORT_DYLIB_PATH`),
-  CPU (Apple Silicon; CUDA удалена из macOS-сборки).
+- Нативный macOS GUI для Pocket-TTS (порт Python `pocket-tts_gui.py`;
+  оригинал — исторический эталон паритета, на этой машине его нет).
+- Модели: **Shtorm-PocketTTS-RU v2 fast/slow** (ONNX): рабочий каталог
+  `models/ru-v2-fast|slow` от корня репозитория; исходники PyTorch-моделей —
+  `/Volumes/T7/Temp/models/Shtorm_PocketTTS_RU_v2` (READ-ONLY).
+- ONNX Runtime (`ort` 2.0.0-rc.11, load-dynamic, `ORT_DYLIB_PATH` или
+  автопоиск `deps/onnxruntime/lib/libonnxruntime.dylib`). Единственное
+  устройство — CPU; CoreML EP — ОПЦИОНАЛЬНО, поузловый фолбэк на CPU,
+  выключен по умолчанию (env `SHTORM_MAC_COREML` / `SHTORM_MAC_COREML_FORMAT`,
+  эксперименты — docs/MACOS.md и research-отчёт).
+- Исследовательские эксперименты CoreML/MLX (research/apple_acceleration/)
+  требовали строгого FP32 — это ограничение ИССЛЕДОВАНИЯ, не приложения:
+  основное приложение поддерживает FP32 (по умолчанию) и INT8 (см. ниже);
+  MLX в приложении не используется, замена ORT на MLX — только по отдельному
+  заданию (выводы — research/apple_acceleration/RESULTS.md).
 - **Точность графов (G6.3).** FP32 — исходный режим и значение по умолчанию
   (все пять графов FP32). INT8 — только ЯВНЫЙ выбор (варианты списка
   «Модель» Fast/Slow INT8): динамически-квантованные
@@ -25,8 +37,9 @@ GUI для Pocket-TTS на Rust; репозиторий —
   задания. Исправленный приоритет «конец абзаца > soft_break» в паузах —
   согласованная семантика (расхождение с Python задокументировано в
   `docs/BENCHMARKS.md` / golden-тестах).
-- Исходный Python PocketTTS-GUI (`C:\PocketTTS-GUI`) — **только чтение**
-  (golden-снимки через `git show comma-semantics:...`).
+- Исходный Python PocketTTS-GUI — исторический эталон golden-паритета
+  (машина Windows-эпохи; golden-файлы уже в `tests/golden/`, для прогона
+  тестов Python не нужен).
 
 ## Архитектура (Cargo workspace)
 
@@ -47,16 +60,20 @@ GUI для Pocket-TTS на Rust; репозиторий —
 - `crates/audio-processing` — `lib.rs` (write_wav16 create_new),
   `stream.rs` (`StreamingWav`: потоковый WAV, уникальный `.partial`;
   G5.1 `finish()` закрывает контейнер БЕЗ публикации, отдельная
-  необратимая `FinalizedWav::publish()` — `MoveFileW` без замены по
-  умолчанию, G5 `overwrite=true` → `MoveFileExW REPLACE|WRITE_THROUGH`;
-  RIFF-лимит).
+  необратимая `FinalizedWav::publish()` — без замены по умолчанию
+  (`publish_no_replace`: Unix — `hard_link`, Windows — `MoveFileW`),
+  G5 `overwrite=true` → атомарная замена (`publish_replace`: Unix —
+  `rename`, Windows — `MoveFileExW REPLACE|WRITE_THROUGH`); RIFF-лимит).
 - `crates/app-core` — оркестрация: `pipeline.rs` (`synthesize_stream`
   с фазами G5.1 `RunPhase::{Generating,Finalizing,Publishing}` и ЕДИНОЙ
   точкой решения о публикации — отмена до неё не публикует, после неё
   конвейер доходит до конца; RunStatus/StreamError (с `publish_failed`)/
   DiagMeta/write_diag_log, `write_chunk_log`/`log_path_for` — общий журнал
-  чанков CLI и GUI; G6.1 `synthesize_stream_with_worker_factory` — файл
-  целиком на внешнем Pocket), `pool.rs` (N воркеров, скользящее окно
+  чанков CLI и GUI (строка «защита от повторов: …» при перегенерации —
+  формат Python GUI; при осознанной перезаписи аудио журнал заменяется
+  атомарно); G6.1 `synthesize_stream_with_worker_factory` — файл
+  целиком на внешнем Pocket; `build_file_tasks` — единая точка ветвления
+  режимов чанкования Standard / TeraTTS Android), `pool.rs` (N воркеров, скользящее окно
   backpressure, catch_unwind, строгий порядок, отмена), `persistent.rs`
   (G6.1: постоянный пул для пакетов — слоты, одалживание `Loaned` с
   per-file seed, параллельный `spawn_workers`, динамическая очередь
@@ -68,17 +85,18 @@ GUI для Pocket-TTS на Rust; репозиторий —
   `sink.rs` (AudioSink: `finish()` +
   `FinalizedSink::publish()`; WavSink/FfmpegSink — writer-поток stdin,
   wait_with_timeout, kill только своего child), `trace_dir.rs` (уникальные
-  каталоги трасс, только создание), `diagnostics.rs` (память/VRAM; G6.1
-  `gpu_free_mb` — префлайт), `settings.rs`
+  каталоги трасс, только создание), `diagnostics.rs` (память процесса;
+  nvidia-smi/VRAM-диагностика удалена вместе с CUDA), `settings.rs`
   (SynthSettings — имена полей Python GUI), бинари `bin/{smoke,bench,
-  ep_probe,synthesize,diag_p2b2,diag_p2b3}.rs` (CLI/диагностика —
-  тестовый инструмент; GUI не должен их
-  запускать, а звать app-core напрямую).
+  synthesize}.rs` (CLI/диагностика; ep_probe/diag_p2b2/diag_p2b3 удалены
+  вместе с CUDA; GUI не должен их запускать, а звать app-core напрямую).
 - `crates/gui` — eframe/egui 0.31: `window.rs` (G6.4: стартовый размер по
   РАБОЧЕЙ области монитора запуска и DPI; 1080×900 с ограничениями
-  560…1440×420…1050, миним не больше экрана; однократное
-  `SetWindowPos` в физических пикселях до первого кадра; никаких
-  resize-циклов), `settings.rs` (GuiSettings, round-trip
+  560…1440×420…1050, миним не больше экрана; никаких resize-циклов.
+  На macOS позиционирование НЕ выполняется — `place_on_launch_monitor`
+  no-op, eframe сам центрирует окно; точная постановка окна одним
+  `SetWindowPos` в физических пикселях — Windows-реализация), `settings.rs`
+  (GuiSettings, round-trip
   unknown keys, атомарная запись tmp create_new + MoveFileExW; G5 — без
   импорта Python-настроек, EOS по умолчанию `Fixed(-4.0)`, флаг
   `overwrite_existing`), `app.rs` (форма, валидация, прогресс/Стоп/статусы,
@@ -108,59 +126,96 @@ GUI для Pocket-TTS на Rust; репозиторий —
   `create_dir_all_no_reparse`, повторная валидация, семантика
   «создан/обновлён/пропущен/отменён/ошибка публикации»),
   `resources.rs` (G4: единый exe-relative резолвер моделей/ORT/
-  ffmpeg; портативный комплект не требует Cargo.toml/CWD), `cli.rs`
+  ffmpeg; портативный комплект не требует Cargo.toml/CWD; в .app bundle —
+  ТОЛЬКО bundle-кандидаты `Contents/Resources/models` +
+  `Contents/Frameworks/libonnxruntime.dylib`, dev-каталоги не участвуют),
+  `platform.rs` (macOS: строгое определение `.app` bundle
+  `<X>.app/Contents/MacOS/<exe>`; пользовательские каталоги через
+  NSSearchPathForDirectoriesInDomains (Foundation/CoreFoundation FFI,
+  вызов обёрнут собственным autorelease pool — возвращаемый массив
+  autoreleased, CFRelease вручную НЕ звать); Documents/AppSupport;
+  `default_output_dir` = Documents/PocketTTS-GUI-Rust/Output), `cli.rs`
   (G6.1.1: строгая диспетчеризация аргументов — неизвестный/повторный
   флаг или плохое значение опции завершает процесс кодом 2 с диагностикой
   ДО открытия окна и загрузки Pocket; `--help` без окна; G6.2: внутренняя
   команда `--internal-batch-worker <канал>` и `--portable-selftest-hybrid`),
   `ipc.rs` (G6.2: локальный IPC диспетчера с дочерними процессами —
-  Named Pipes, duplex, OVERLAPPED I/O, кадры u32+JSON, проверка PID
-  клиента, PIPE_REJECT_REMOTE_CLIENTS; синхронные handle для duplex-
-  протокола непригодны — взаимная блокировка чтения/записи),
-  `hybrid.rs` (G6.2: гибридная IPC-инфраструктура — Named Pipes duplex,
-  протокол Cmd/Ev, внутренний worker-режим `--internal-batch-worker`
-  (Pocket на процесс), Job Object KILL_ON_JOB_CLOSE, watchdog,
-  контролируемый shutdown; файловый мультипроцесс G6.6 сохранён как
-  диагностический), `chunkpipe.rs` (G6.7: мультипроцессный ЧАНК-конвейер —
-  диспетчер владеет файлами строго последовательно, чанки текущего файла
-  распределяются между Pocket дочерних процессов, PCM возвращается
-  бинарными кадрами f32 LE за JSON-заголовком ChunkDone, упорядоченная
-  сборка/публикация у диспетчера, окно C+2; см.
+  на macOS AF_UNIX доменные сокеты (duplex, кадры u32 LE+JSON, имена
+  `pockettts-*` во временном каталоге, retry bind при EADDRINUSE/EEXIST);
+  Named Pipes + OVERLAPPED I/O — Windows-реализация того же протокола),
+  `hybrid.rs` (G6.2: гибридная IPC-инфраструктура — протокол Cmd/Ev,
+  внутренний worker-режим `--internal-batch-worker` (Pocket на процесс),
+  watchdog, контролируемый shutdown; на macOS гибель GUI рвёт доменный
+  сокет — воркер завершается сам; Windows Job Object — историч.;
+  кадр `ChunkDone` несёт необязательную заметку `repeat_note`:
+  перегенерации видны в журнале чанков и при P>1), `chunkpipe.rs`
+  (G6.7: мультипроцессный ЧАНК-конвейер — диспетчер владеет файлами
+  строго последовательно, чанки текущего файла распределяются между
+  Pocket дочерних процессов, PCM возвращается бинарными кадрами f32 LE
+  за JSON-заголовком ChunkDone, упорядоченная сборка/публикация и
+  ПОЛНЫЙ журнал чанков собираются у диспетчера, окно C+2; см.
   `docs/G6_7_UNIFIED_CHUNK_POOL.md`), `main.rs`
   (шрифты/кириллица + диагностические `--portable-*` режимы через cli.rs;
-  G6.2.3: release — `windows_subsystem="windows"` (консольного окна нет;
-  debug остаётся консольным), диагностика в том же EXE через явные
-  redirects, MessageBox только при отсутствии stderr; внутренний
-  worker-режим НИКОГДА не открывает окно).
-- `tools/build-portable.ps1` + `tools/portable/` — G4-сборка комплекта:
-  новый каталог вне репозитория, без удалений, проверка размеров/SHA256,
-  manifest; лицензии/notices, VC++ runtime, FFmpeg, FP32-модели.
-- `docs/` — SAFETY_AUDIT, GUI_PLAN, FEATURE_PARITY, NEXT_STEPS,
-  BENCHMARKS, ARCHITECTURE, PREPARATION_REPORT,
-  G3_BATCH, PORTABLE_BUILD.
-- `tests/golden/` — chunking (96), char_rules (314), pauses (20).
-  Генераторы: `tools/gen_*_golden.py` (venv-питон `C:\PocketTTS-GUI\venv`).
+  на macOS — обычное приложение с консолью при запуске из терминала;
+  `windows_subsystem`/скрытие консоли/MessageBox — Windows-специфика;
+  внутренний worker-режим НИКОГДА не открывает окно; `--internal-batch-worker`
+  на macOS РАБОТАЕТ (worker_main кроссплатформенный, IPC — AF_UNIX)).
+- `tools/*.ps1` — ИСТОРИЧЕСКИЕ Windows-утилиты (smoke/g6*-прогоны,
+  build-portable); на macOS не запускать, актуальная проверка — CLI
+  `synthesize` (см. «Правила разработки»). Python-генераторы
+  `tools/gen_*_golden.py` — исторические (нужен Python-эталон);
+  `tests/golden/` уже содержит все кейсы.
+- `tools/*.sh|*.py` (macOS, АКТУАЛЬНЫЕ): `build-app-bundle.sh` — автономный
+  `dist/PocketTTS-GUI-Rust.app` (release + модели fast/slow FP32+INT8 +
+  ORT dylib + статический ffmpeg + лицензии + Info.plist + ad-hoc codesign
+  снизу вверх; НИЧЕГО не удаляет, существующий .app не перезаписывает —
+  отказ с подсказкой); `build-dmg.sh` — ОСНОВНОЙ формат распространения:
+  установочный `dist/PocketTTS-GUI-Rust-macOS-arm64.dmg` (UDZO zlib-9
+  read-only, APFS-клон .app в staging + симсылк Applications + фон со
+  стрелкой через Finder-AppleScript — best effort; hdiutil verify +
+  контрольное монтирование с проверками + SHA256; существующий DMG не
+  пересоздаётся); ZIP — легаси, только `SHTORM_MAKE_ZIP=1`;
+  `fetch-ffmpeg-prebuilt.sh` —
+  закреплённый статический ffmpeg 9.0.2 arm64 (martin-riedl.de, SHA256,
+  проверки file/otool/minos≤13/энкодеры/кодирование всех пресетов GUI);
+  `build-ffmpeg-static.sh` — резервная самостоятельная сборка из исходников;
+  `make_app_icon.py` — AppIcon.icns; `make_dmg_background.py` — фон DMG.
+  Устройство и приёмка — `docs/MACOS_APP_BUNDLE.md`; инструкция первого
+  запуска (Gatekeeper, English) — `INSTALL_MACOS.md`.
+- `docs/` — актуально для macOS: MACOS.md (сборка/запуск на Apple
+  Silicon), MACOS_APP_BUNDLE.md (автономный .app: компоненты, подпись,
+  приёмка), G6_7_UNIFIED_CHUNK_POOL.md, G7_SPEC_CORRECTIONS.md (режим
+  TeraTTS Android), SAFETY_AUDIT, ARCHITECTURE, BENCHMARKS; в корне —
+  INSTALL_MACOS.md (инструкция первого запуска .app, English). Остальные
+  (CUDA_*, G6_*, PORTABLE_BUILD, …) — исторические Windows-этапы;
+  сводная история — docs/HISTORY_WINDOWS.md.
+- `tests/golden/` — chunking (96), char_rules (314), pauses (20),
+  android_chunking (38 кейсов + эталон 99 чанков).
+- `research/apple_acceleration/` — исследование CoreML/MLX (B1–B5):
+  скрипты + RESULTS.md; к рантайму приложения не относится.
 
 ## Критически важная безопасность
 
-**В проекте был серьёзный инцидент**: ошибочный `remove_dir_all` по
-пользовательскому пути удалил часть домашнего профиля Windows и git-репозиторий
-(подробности и хронология — `docs/SAFETY_AUDIT.md`). Поэтому:
+**В проекте был серьёзный инцидент** (Windows-эпоха проекта): ошибочный
+`remove_dir_all` по пользовательскому пути удалил часть домашнего профиля и
+git-репозиторий (подробности и хронология — `docs/SAFETY_AUDIT.md`). Поэтому:
 
 - **Категорически запрещено рекурсивное удаление** файлов/каталогов
   (`remove_dir_all`, `Remove-Item -Recurse`, `rd /s`, `git clean -fd`,
   `git reset --hard` и эквиваленты). В кодовой базе рекурсивных удалений нет —
   не возвращать их.
 - Не проводить негативные файловые тесты на реальных пользовательских
-  каталогах (дом, корень проекта, диск) — только уникальные песочницы %TEMP%.
+  каталогах (дом, корень проекта, диск) — только уникальные песочницы во
+  временном каталоге (`$TMPDIR`/`/tmp`).
 - **Существующие выходные файлы по умолчанию не перезаписываются**: аудио —
   `create_new` + уникальный `.partial` (`{stem}.{нс}.{pid}.{счётчик}
-  .partial.{ext}`) + публикация `MoveFileW` БЕЗ замены
-  (`publish_no_replace`); ffmpeg `-n`.
+  .partial.{ext}`) + публикация БЕЗ замены (`publish_no_replace`;
+  macOS — `hard_link`, Windows — `MoveFileW`); ffmpeg `-n`.
 - **G5 — единственное исключение для аудио**: при явном
   `overwrite_existing=true` (GUI-чекбокс) разрешена замена готового файла
   назначения. Старый файл НЕ удаляется заранее; замена — атомарная
-  `MoveFileExW REPLACE_EXISTING|WRITE_THROUGH` только после успешной
+  (`publish_replace`: macOS — `rename(2)`, Windows — `MoveFileExW
+  REPLACE|WRITE_THROUGH`) только после успешной
   финализации sink (G5.1: решение принимается в ЕДИНОЙ точке после
   генерации; отмена после неё уже не отзывает замену — UI отключает
   «Стоп» и показывает «Сохранение результата…»). При ошибке/отмене старый
@@ -169,35 +224,30 @@ GUI для Pocket-TTS на Rust; репозиторий —
   каталогов (`create_dir_all_no_reparse` — без следования по ссылкам).
   Входные тексты, WAV-голос, модели и настройки замене не подлежат.
 - Другая разрешённая замена — собственный конфиг GUI
-  `PocketTTS-GUI-Rust.json` (atomic: unique tmp + `MoveFileExW
-  REPLACE_EXISTING|WRITE_THROUGH`; G6.2.3: автосохранение при штатном
-  закрытии окна; непрочитанный при старте конфиг автоматически НЕ
-  перезаписывается; G6.5: при отсутствии нового файла настройки один раз
-  переносятся из прежнего `shtorm_gui_settings.json` — он только читается,
-  не удаляется и не изменяется; повреждённый новый конфиг не подменяется
-  старым).
-- **G6.2.3 — окна консоли**: release-GUI — Windows GUI-подсистема;
-  консольные дочерние процессы (`ffmpeg`, `nvidia-smi`) спавнятся через
-  `app_core::hide_console()` (CREATE_NO_WINDOW), дочерние worker-процессы —
-  тот же GUI-exe. Не возвращать `ShowWindow(SW_HIDE)`/`FreeConsole()` как
-  решение: можно скрыть консоль пользователя или потерять диагностику;
-  вывод диагностики должен оставаться доступным через перенаправленные
-  stdout/stderr и ExitCode.
-- **G6.2 — дочерние процессы синтеза**: GUI-процесс запускает ТОЛЬКО
-  собственный exe (`--internal-batch-worker`) и завершает/kill'ит только
-  свои дочерние PID (плюс Windows Job Object KILL_ON_JOB_CLOSE — гибель GUI
-  не оставляет сирот). Дочерний процесс ПОВТОРНО проверяет безопасность
-  пути результата перед записью. Таймаут постановки в очередь писателя
-  ffmpeg — `STDIN_STALL_TIMEOUT` 5 с (4 одновременных ffmpeg под
-  нагрузкой; зависший энкодер по-прежнему диагностируется).
-- Не изменять: Python-проект `C:\PocketTTS-GUI`, системные настройки/PATH/
-  профиль/SSH/GPG/глобальные инструменты, модели Shtorm.
-- Перед значительными изменениями: `git status` чист + верифицированный
-  резервный zip на NAS (`<NAS>\Temp2\ShtormTTS-Windows-
-  backup-<hash>.zip`, CRC-проверка). Нет бэкапа — сначала создать.
-- Тесты не удаляют файлы (артефакты остаются в %TEMP%); юнит-тесты «на
-  реальных путях» запрещены; зависающие сценарии — только в дочернем
-  процессе с внешним таймаутом.
+  `PocketTTS-GUI-Rust.json` (atomic: unique tmp + атомарная замена;
+  автосохранение при штатном закрытии окна; непрочитанный при старте
+  конфиг автоматически НЕ перезаписывается; повреждённый конфиг не
+  подменяется). Расположение: .app bundle — `~/Library/Application
+  Support/PocketTTS-GUI-Rust/` (внутрь .app НИЧЕГО не пишется; миграции —
+  только чтение источников), dev-запуск — рядом с exe, как раньше.
+  Результаты в bundle-режиме по умолчанию — `~/Documents/PocketTTS-GUI-
+  Rust/Output` (явный выбор пользователя не перезаписывается).
+- **Дочерние процессы**: GUI-процесс запускает ТОЛЬКО собственный exe
+  (`--internal-batch-worker`) и завершает/kill'ит только свои дочерние
+  PID; на macOS смерть родителя рвёт доменный сокет — воркер завершается
+  сам (Windows Job Object — историч.). Дочерний процесс ПОВТОРНО
+  проверяет безопасность пути результата перед записью. Таймаут постановки
+  в очередь писателя ffmpeg — `STDIN_STALL_TIMEOUT` 5 с (зависший
+  энкодер диагностируется).
+- Не изменять: системные настройки/PATH/профиль/SSH/GPG/глобальные
+  инструменты, модели Shtorm (включая `/Volumes/T7/Temp/models/…`).
+- Перед значительными изменениями: `git status` чист + контрольная точка
+  `git commit`; для рискованных правок — верифицированный zip-бэкап вне
+  рабочего каталога (правило из инцидента; NAS-путь Windows-эпохи не
+  актуален). Нет контрольной точки — сначала создать.
+- Тесты не удаляют файлы (артефакты остаются во временном каталоге);
+  юнит-тесты «на реальных путях» запрещены; зависающие сценарии — только
+  в дочернем процессе с внешним таймаутом.
 
 ## Правила разработки
 
@@ -206,10 +256,24 @@ GUI для Pocket-TTS на Rust; репозиторий —
 - Изменения — небольшими проверяемыми шагами; после каждого: `cargo fmt`,
   `cargo clippy --all-targets` (0 предупреждений — норма проекта),
   `cargo test` (все зелёные).
-- Изменения, затрагивающие синтез → короткий CPU smoke
-  (`tools/smoke-cpu.ps1`).
-- Golden-паритет с Python обязателен (генераторы идемпотентны, Python не
-  менять). Детерминизм: seed+индекс чанка, 1w≡2w — побитово.
+- Изменения, затрагивающие синтез → короткий CPU smoke через CLI:
+
+  ```bash
+  printf 'Съешь же ещё этих мягких французских булок, да выпей чаю.' > /tmp/pockettts_smoke.txt
+  ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib
+  V="/Volumes/T7/Temp/models/Microsoft Brian.wav"
+  ./target/release/synthesize --model-dir models/ru-v2-fast --voice "$V" \
+    --text-file /tmp/pockettts_smoke.txt --out out/smoke_a.wav --threads 4
+  ./target/release/synthesize --model-dir models/ru-v2-fast --voice "$V" \
+    --text-file /tmp/pockettts_smoke.txt --out out/smoke_b.wav --threads 4
+  shasum -a 256 out/smoke_a.wav out/smoke_b.wav   # хэши обязаны совпасть
+  ```
+
+  Два разных выходных файла (перезапись без overwrite запрещена); SHA256
+  обязан совпасть побитово (seed 42 по умолчанию).
+- Golden-паритет с Python — через фиксированные кейсы `tests/golden/`
+  (регенерация генераторами — только по отдельному заданию, эталонная
+  машина историческая). Детерминизм: seed+индекс чанка, 1w≡2w — побитово.
 - Историю Git не переписывать; логические этапы — отдельными коммитами.
 - Длительные бенчмарки/стрессы — только по явному заданию.
 - Логи/трассы/большие исходники не вставлять в ответы целиком: писать в
