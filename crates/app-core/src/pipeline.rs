@@ -519,6 +519,9 @@ pub struct ChunkLogRow {
     pub denoise: DenoiseChunkStatus,
     pub speech_samples: usize,
     pub pause_s: Option<f32>,
+    /// Сработавшая защита от повторов: строка «защита от повторов: …»
+    /// (как truncation_note в Python GUI), None — без перегенерации.
+    pub repeat_note: Option<String>,
 }
 
 /// `{out-stem}_log.txt` рядом с файлом (как Python GUI `{имя}_log.txt`).
@@ -597,6 +600,11 @@ fn write_chunk_log_text(w: &mut String, o: &StreamOutcome, meta: &ChunkLogMeta) 
                 .unwrap_or_else(|| "нет (конец файла)".into()),
             c.denoise
         );
+        // сработавшая защита от повторов — отдельной строкой, как
+        // truncation_note в _write_chunk_log Python GUI
+        if let Some(note) = &c.repeat_note {
+            let _ = writeln!(w, "    -> {note}");
+        }
     }
 }
 
@@ -658,6 +666,85 @@ mod chunk_log_tests {
             err.to_string().contains("File exists") || err.to_string().contains("exists"),
             "ожидался EEXIST: {err}"
         );
+    }
+    /// Повтор (защита от повторов) отражается в журнале чанков отдельной
+    /// строкой после строки чанка — как truncation_note в Python GUI;
+    /// у чанков без повтора строки нет.
+    #[test]
+    fn chunk_log_text_prints_repeat_note() {
+        use super::{
+            write_chunk_log_text, ChunkLogMeta, ChunkLogRow, DenoiseReport, RunStatus,
+            StreamOutcome,
+        };
+        use crate::pool::DenoiseChunkStatus;
+        let outcome = StreamOutcome {
+            status: RunStatus::Completed,
+            path: None,
+            partial_path: std::path::PathBuf::from("/tmp/x.partial.wav"),
+            workers: 1,
+            base_seed: 42,
+            max_buffered: 0,
+            max_buffered_bytes: 0,
+            chunks_done: 2,
+            total_chunks: 2,
+            sample_rate: 24000,
+            speech_samples: 24000,
+            pause_samples: 0,
+            denoise_report: DenoiseReport {
+                applied: 0,
+                off: 2,
+                missing: 0,
+                failed: 0,
+                first_error: None,
+            },
+            chunks: vec![
+                ChunkLogRow {
+                    index: 0,
+                    text: "Первая фраза.".into(),
+                    worker_id: Some(0),
+                    ms: Some(1000),
+                    denoise: DenoiseChunkStatus::Off,
+                    speech_samples: 12000,
+                    pause_s: Some(0.5),
+                    repeat_note: None,
+                },
+                ChunkLogRow {
+                    index: 1,
+                    text: "Вторая фраза требовала перегенерации.".into(),
+                    worker_id: Some(0),
+                    ms: Some(4200),
+                    denoise: DenoiseChunkStatus::Off,
+                    speech_samples: 12000,
+                    pause_s: None,
+                    repeat_note: Some(
+                        "защита от повторов: EOS не сработал (4.9 с при лимите 4.8 с), \
+перегенерация с новым шумом (3.1 с)"
+                            .to_string(),
+                    ),
+                },
+            ],
+            plan_notes: Vec::new(),
+        };
+        let meta = ChunkLogMeta {
+            device: "cpu".into(),
+            format: "Wav".into(),
+            preset: "-".into(),
+        };
+        let mut text = String::new();
+        write_chunk_log_text(&mut text, &outcome, &meta);
+        let lines: Vec<&str> = text.lines().collect();
+        let second = lines
+            .iter()
+            .position(|l| l.starts_with("[2] "))
+            .expect("строка второго чанка");
+        assert_eq!(
+            lines[second + 2],
+            "    -> защита от повторов: EOS не сработал (4.9 с при лимите 4.8 с), \
+перегенерация с новым шумом (3.1 с)"
+        );
+        // у первого чанка заметки нет: за его строкой идёт строка второго чанка
+        let first = lines.iter().position(|l| l.starts_with("[1] ")).unwrap();
+        assert!(!lines[first + 1].contains("защита от повторов"));
     }
 }
 
@@ -1033,6 +1120,7 @@ where
                     .unwrap_or(DenoiseChunkStatus::Off),
                 speech_samples: t.as_ref().map(|t| t.samples).unwrap_or(0),
                 pause_s: tasks[i].pause_s,
+                repeat_note: t.as_ref().and_then(|t| t.repeat_note.clone()),
             }
         })
         .collect();
@@ -1144,6 +1232,7 @@ mod stream_error_tests {
                 speech: vec![task.index as f32],
                 pause_s: task.pause_s,
                 denoise: crate::pool::DenoiseChunkStatus::Off,
+                repeat_note: None,
             })
         }
     }
@@ -1315,6 +1404,7 @@ mod publish_phase_tests {
                 speech: vec![0.5f32; 240],
                 pause_s: task.pause_s,
                 denoise: crate::pool::DenoiseChunkStatus::Off,
+                repeat_note: None,
             })
         }
     }

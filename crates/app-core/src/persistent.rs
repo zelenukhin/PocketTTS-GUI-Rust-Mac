@@ -384,6 +384,7 @@ mod tests {
                 speech: vec![self.id as f32],
                 pause_s: None,
                 denoise: crate::pool::DenoiseChunkStatus::Off,
+                repeat_note: None,
             })
         }
     }
@@ -571,6 +572,7 @@ mod tests {
                 speech: vec![task.index as f32],
                 pause_s: task.pause_s,
                 denoise: crate::pool::DenoiseChunkStatus::Off,
+                repeat_note: None,
             })
         }
     }
@@ -632,6 +634,7 @@ mod tests {
                     speech: vec![self.id as f32],
                     pause_s: None,
                     denoise: crate::pool::DenoiseChunkStatus::Off,
+                    repeat_note: None,
                 })
             }
         }

@@ -20,5 +20,5 @@ pub mod pocket;
 pub use pocket::CleanOutcome;
 pub use pocket::{
     high_shelf, read_voice, resample, Bpe, Device, EosTail, GraphStems, LoadOptions,
-    ModelPrecision, Pocket, POCKET_MAX_CHUNK_CHARS, POCKET_RATE,
+    ModelPrecision, Pocket, RepeatInfo, SaidChunk, POCKET_MAX_CHUNK_CHARS, POCKET_RATE,
 };

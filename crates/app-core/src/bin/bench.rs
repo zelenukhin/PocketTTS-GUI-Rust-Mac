@@ -235,7 +235,9 @@ fn main() -> Result<()> {
     let t = Instant::now();
     for i in 0..args.warmup {
         let phrase = &corpus[(i as usize) % corpus.len()];
-        let _ = engine.say_chunk(phrase, &voice, 1_000_000 + i as u64)?;
+        let _ = engine
+            .say_chunk(phrase, &voice, 1_000_000 + i as u64)?
+            .speech;
     }
     let warmup_s = t.elapsed().as_secs_f32();
     let mem_warm = sample_mem();
@@ -281,7 +283,7 @@ fn main() -> Result<()> {
     for i in 0..args.chunks {
         let phrase = &corpus[(i as usize) % corpus.len()];
         let t = Instant::now();
-        let audio = engine.say_chunk(phrase, &voice, i as u64)?;
+        let audio = engine.say_chunk(phrase, &voice, i as u64)?.speech;
         times.push(t.elapsed().as_secs_f32());
         audio_secs += audio.len() as f32 / POCKET_RATE as f32;
         drop(audio); // инструмент не копит аудио

@@ -1020,6 +1020,7 @@ fn process_chunk(
             speech: vec![marker; 240],
             pause_s: task.pause_s,
             denoise: DenoiseChunkStatus::Off,
+            repeat_note: None,
         });
     }
     let mut worker = slot

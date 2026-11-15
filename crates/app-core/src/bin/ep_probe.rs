@@ -184,7 +184,7 @@ fn main() -> Result<()> {
         },
     )?;
     let text = text_processing::to_model_stress_notation(&args.text);
-    let audio = engine.say_chunk(&text, &args.voice, 0)?;
+    let audio = engine.say_chunk(&text, &args.voice, 0)?.speech;
     println!(
         "сгенерировано {:.2} с аудио (с профилированием — медленнее обычного)",
         audio.len() as f32 / shtorm_engine::POCKET_RATE as f32

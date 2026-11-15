@@ -187,7 +187,8 @@ fn main() -> Result<()> {
         let t = Instant::now();
         let audio = engine
             .say_chunk(&model_text, &voice, i as u64)
-            .with_context(|| format!("say_chunk #{}", i))?;
+            .with_context(|| format!("say_chunk #{}", i))?
+            .speech;
         let gen_s = t.elapsed().as_secs_f32();
         let audio_s = audio.len() as f32 / POCKET_RATE as f32;
         let peak = audio.iter().fold(0f32, |m, v| m.max(v.abs()));

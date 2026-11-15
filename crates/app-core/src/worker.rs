@@ -109,12 +109,22 @@ pub fn real_worker_factory(
     }
 }
 
+/// Заметка о сработавшей защите от повторов — дословно как
+/// generate_audio_with_repeat_guard в synthesis_worker.py (Python GUI).
+pub(crate) fn repeat_note(info: &shtorm_engine::RepeatInfo) -> String {
+    format!(
+        "защита от повторов: EOS не сработал ({:.1} с при лимите {:.1} с), перегенерация с новым шумом ({:.1} с)",
+        info.first_s, info.cap_s, info.final_s
+    )
+}
+
 impl ChunkWorker for RealWorker {
     fn process(&mut self, task: &Task) -> Result<ChunkAudio> {
-        let audio = self
+        let said = self
             .engine
             .say_chunk(&task.model_text, &self.voice, task.index)?;
-        let mut piece = audio;
+        let repeat_note = said.repeat.as_ref().map(repeat_note);
+        let mut piece = said.speech;
         if self.brightness_db > 0.05 {
             high_shelf(&mut piece, self.brightness_db, 3000.0, POCKET_RATE as f32);
         }
@@ -141,6 +151,7 @@ impl ChunkWorker for RealWorker {
             speech: piece,
             pause_s: task.pause_s,
             denoise,
+            repeat_note,
         })
     }
 }
@@ -208,5 +219,30 @@ mod tests {
         assert_eq!(p.eos_tail_short, EosTail::Default);
         assert_eq!(p.eos_tail_long, EosTail::Fixed(0));
         assert_ne!(p.eos_tail_short, p.eos_tail_long);
+    }
+    /// Формат заметки — дословно как generate_audio_with_repeat_guard
+    /// в synthesis_worker.py (Python GUI).
+    #[test]
+    fn repeat_note_matches_python_format() {
+        use super::repeat_note;
+        use shtorm_engine::RepeatInfo;
+        let note = repeat_note(&RepeatInfo {
+            first_s: 4.9,
+            cap_s: 4.8,
+            final_s: 3.1,
+        });
+        assert_eq!(
+            note,
+            "защита от повторов: EOS не сработал (4.9 с при лимите 4.8 с), перегенерация с новым шумом (3.1 с)"
+        );
+        let note2 = repeat_note(&RepeatInfo {
+            first_s: 11.25,
+            cap_s: 11.0,
+            final_s: 9.04,
+        });
+        assert_eq!(
+            note2,
+            "защита от повторов: EOS не сработал (11.2 с при лимите 11.0 с), перегенерация с новым шумом (9.0 с)"
+        );
     }
 }

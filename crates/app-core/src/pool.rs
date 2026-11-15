@@ -47,6 +47,9 @@ pub struct ChunkAudio {
     pub speech: Vec<f32>,
     pub pause_s: Option<f32>,
     pub denoise: DenoiseChunkStatus,
+    /// Сработавшая защита от повторов: заметка для журнала чанков
+    /// (формат как в Python GUI), None — EOS закрыл фразу с первой попытки.
+    pub repeat_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +94,8 @@ pub struct ChunkTiming {
     pub ms: u128,
     pub denoise: DenoiseChunkStatus,
     pub samples: usize,
+    /// Заметка о перегенерации (защита от повторов) — в журнал чанков.
+    pub repeat_note: Option<String>,
 }
 
 /// Итоги задания.
@@ -379,6 +384,7 @@ where
                     ms,
                     denoise: audio.denoise.clone(),
                     samples: audio.speech.len(),
+                    repeat_note: audio.repeat_note.clone(),
                 });
                 match &audio.denoise {
                     DenoiseChunkStatus::Applied => denoise.applied += 1,
@@ -515,6 +521,7 @@ mod tests {
                 speech: vec![task.index as f32; (task.index as usize % 3) + 1],
                 pause_s: task.pause_s,
                 denoise: DenoiseChunkStatus::Off,
+                repeat_note: None,
             })
         }
     }

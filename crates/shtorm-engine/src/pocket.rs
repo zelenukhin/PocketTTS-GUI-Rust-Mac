@@ -773,6 +773,26 @@ pub enum CleanOutcome {
     RunFailed(String),
 }
 
+/// Метрики сработавшей защиты от повторов (say_chunk): первая попытка не
+/// закрылась по EOS и фраза перегенерирована с новым шумом.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RepeatInfo {
+    /// Длительность неудачной первой попытки, с.
+    pub first_s: f32,
+    /// Лимит первой попытки, с.
+    pub cap_s: f32,
+    /// Длительность принятой (второй) попытки, с.
+    pub final_s: f32,
+}
+
+/// Результат say_chunk: аудио + наблюдаемость защиты от повторов
+/// (None — EOS закрыл фразу с первой попытки или защита выключена).
+#[derive(Debug, Clone)]
+pub struct SaidChunk {
+    pub speech: Vec<f32>,
+    pub repeat: Option<RepeatInfo>,
+}
+
 impl Pocket {
     pub fn load(dir: &Path, opts: &LoadOptions) -> Result<Self> {
         let open = |stem: &str| -> Result<Session> {
@@ -1061,13 +1081,13 @@ impl Pocket {
 
     /// Speech for [text] (stress as U+0301) in the voice of the recording [voice], 24 kHz.
     pub fn say(&mut self, text: &str, voice: &str) -> Result<Vec<f32>> {
-        self.say_chunk(text, voice, 0)
+        Ok(self.say_chunk(text, voice, 0)?.speech)
     }
 
     /// Как `say`, но с per-chunk seed: RNG сеется заново как `seed + chunk_index`
     /// (зеркалит torch.manual_seed(seed + chunk_index) из Python-воркера).
     /// Детерминизм не зависит от того, какой воркер взял чанк.
-    pub fn say_chunk(&mut self, text: &str, voice: &str, chunk_index: u64) -> Result<Vec<f32>> {
+    pub fn say_chunk(&mut self, text: &str, voice: &str, chunk_index: u64) -> Result<SaidChunk> {
         if let Some(base) = self.seed {
             self.rng = rand::rngs::StdRng::seed_from_u64(base.wrapping_add(chunk_index));
         }
@@ -1104,6 +1124,7 @@ impl Pocket {
         // said again with other noise — that one almost always ends. The second try is taken
         // as it is (no worse than before).
         let mut latents = Vec::new();
+        let mut repeat: Option<RepeatInfo> = None;
         for attempt in 0..2 {
             let cap = if attempt == 0 {
                 limit + eos_extra + 1
@@ -1111,6 +1132,16 @@ impl Pocket {
                 max_frames
             };
             let (l, ended) = self.generate(&cond_voice, &emb, n, cap, eos_extra, &mut tim)?;
+            if attempt == 0 && !ended && self.anti_repeat {
+                // первая попытка не закрылась по EOS и будет перегенерирована:
+                // метрики для заметки в журнале чанков (как generate_audio_with_repeat_guard
+                // в synthesis_worker.py)
+                repeat = Some(RepeatInfo {
+                    first_s: (l.len() / 32) as f32 / 12.5,
+                    cap_s: cap as f32 / 12.5,
+                    final_s: 0.0,
+                });
+            }
             latents = l;
             if ended || !self.anti_repeat {
                 break;
@@ -1122,6 +1153,14 @@ impl Pocket {
                     text.chars().take(60).collect::<String>()
                 );
             }
+        }
+        if let Some(info) = &mut repeat {
+            info.final_s = (latents.len() / 32) as f32 / 12.5;
+            log::info!(
+                "Shtorm: repeat done ({:.1} s -> {:.1} s)",
+                info.first_s,
+                info.final_s
+            );
         }
         // the decoder, 15 frames at a time (as the streaming runtime does)
         let t_dec = std::time::Instant::now();
@@ -1174,7 +1213,10 @@ impl Pocket {
                 dec_total as f64 / 1e6,
             );
         }
-        Ok(audio)
+        Ok(SaidChunk {
+            speech: audio,
+            repeat,
+        })
     }
 
     /// The latent frames of one try, at most [cap]; true if the model ended the speech itself.
@@ -1753,7 +1795,7 @@ mod real_model {
                 texts
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| p.say_chunk(t, &voice, i as u64).expect("legacy say"))
+                    .map(|(i, t)| p.say_chunk(t, &voice, i as u64).expect("legacy say").speech)
                     .collect()
             })
         };
@@ -1764,7 +1806,11 @@ mod real_model {
                 texts
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| p.say_chunk(t, &voice, i as u64).expect("binding say"))
+                    .map(|(i, t)| {
+                        p.say_chunk(t, &voice, i as u64)
+                            .expect("binding say")
+                            .speech
+                    })
                     .collect()
             })
         };
@@ -1791,25 +1837,26 @@ mod real_model {
             p.anti_repeat = anti_repeat;
             p.say_chunk(retry_text, &voice, 9).expect("retry say")
         };
+        // ( SaidChunk → речь: ниже сравниваются длительности и побитовый паритет )
         let legacy_retry = one_run(Some("0"), true);
         let binding_retry = one_run(Some("1"), true);
         let single_attempt = one_run(Some("0"), false);
         eprintln!(
             "[retry] legacy {} сэмплов, binding {} сэмплов, без повтора {} сэмплов",
-            legacy_retry.len(),
-            binding_retry.len(),
-            single_attempt.len()
+            legacy_retry.speech.len(),
+            binding_retry.speech.len(),
+            single_attempt.speech.len()
         );
         assert_eq!(
-            words(&legacy_retry),
-            words(&binding_retry),
+            words(&legacy_retry.speech),
+            words(&binding_retry.speech),
             "anti-repeat retry: старый и новый пути разошлись"
         );
         assert!(
-            legacy_retry.len() > single_attempt.len(),
+            legacy_retry.speech.len() > single_attempt.speech.len(),
             "вторая попытка не сработала: {} <= {}",
-            legacy_retry.len(),
-            single_attempt.len()
+            legacy_retry.speech.len(),
+            single_attempt.speech.len()
         );
     }
 
@@ -1833,7 +1880,8 @@ mod real_model {
             let mut p = cuda_load(&d, 4);
             let audio = p
                 .say_chunk("Ну? Хорошо\u{301}.", &voice, cycle)
-                .expect("say");
+                .expect("say")
+                .speech;
             assert!(!audio.is_empty());
             let peak = vram_used_mb().expect("nvidia-smi во время сессии");
             assert!(
@@ -1895,14 +1943,14 @@ mod real_model {
 
         for (i, (seq, conc)) in sequential.iter().zip(&concurrent).enumerate() {
             assert_eq!(
-                words(seq),
-                words(conc),
+                words(&seq.speech),
+                words(&conc.speech),
                 "чанк {i}: два одновременных CUDA-воркера дали другой результат"
             );
         }
         eprintln!(
             "[concurrent] 2 воркера == 1 воркер, {} сэмплов",
-            concurrent.iter().map(|a| a.len()).sum::<usize>()
+            concurrent.iter().map(|a| a.speech.len()).sum::<usize>()
         );
     }
 
@@ -1926,7 +1974,7 @@ mod real_model {
             "Ну? Хорошо\u{301}.",
         ] {
             let t = std::time::Instant::now();
-            let a = p.say_chunk(text, &voice, 1).unwrap();
+            let a = p.say_chunk(text, &voice, 1).unwrap().speech;
             let secs = a.len() as f32 / POCKET_RATE as f32;
             eprintln!("{secs:.2} s audio in {:.2} s", t.elapsed().as_secs_f32());
             assert!(secs > 0.5 && secs < 12.0 && a.iter().all(|v| v.is_finite()));
@@ -1952,7 +2000,7 @@ mod real_model {
                 },
             )
             .unwrap();
-            p.say_chunk(text, &voice, 7).unwrap()
+            p.say_chunk(text, &voice, 7).unwrap().speech
         };
         let b = {
             let mut p = Pocket::load(
@@ -1963,7 +2011,7 @@ mod real_model {
                 },
             )
             .unwrap();
-            p.say_chunk(text, &voice, 7).unwrap()
+            p.say_chunk(text, &voice, 7).unwrap().speech
         };
         assert_eq!(a.len(), b.len());
         assert_eq!(a, b, "same seed + chunk index must be bit-identical");
