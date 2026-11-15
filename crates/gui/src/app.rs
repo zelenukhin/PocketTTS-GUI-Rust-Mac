@@ -1142,7 +1142,7 @@ impl ShtormApp {
                     });
                 },
                 |ui| {
-                    checkbox_row(ui, &mut s.anti_repeat, "Защита от повторов (двухпопытная)");
+                    checkbox_row(ui, &mut s.anti_repeat, "Защита от повторов (две попытки)");
                     checkbox_row(ui, &mut s.denoise, "Очистка звука (DPDFNet)");
                     slider_row(ui, "Яркость (дБ):", |ui| {
                         ui.add(
@@ -3706,7 +3706,7 @@ mod tests {
                     ui.set_width(500.0);
                     let mut checked = true;
                     let (icon, text) =
-                        checkbox_row_resp(ui, &mut checked, "Защита от повторов (двухпопытная)");
+                        checkbox_row_resp(ui, &mut checked, "Защита от повторов (две попытки)");
                     rects = Some((icon.rect, text.rect));
                 });
             });
