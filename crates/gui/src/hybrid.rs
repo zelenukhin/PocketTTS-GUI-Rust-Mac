@@ -245,6 +245,11 @@ pub enum Ev {
         /// Тег статуса денойза: "applied"/"off"/"missing"/"failed: …".
         denoise: String,
         samples: u32,
+        /// Сработавшая защита от повторов (заметка для журнала чанков),
+        /// None — EOS закрыл фразу с первой попытки. Необязательное поле
+        /// (default) — кадры без него читаются старым кодом без паники.
+        #[serde(default)]
+        repeat_note: Option<String>,
         #[serde(skip)]
         pcm: Option<Vec<u8>>,
     },
@@ -732,6 +737,7 @@ fn worker_loop(
                         pause_s: audio.pause_s,
                         denoise: denoise_tag(&audio.denoise),
                         samples,
+                        repeat_note: audio.repeat_note.clone(),
                         pcm: Some(pcm_to_frame(&audio.speech)),
                     });
                 }
@@ -1334,6 +1340,9 @@ pub enum ChildEvent {
         index: u64,
         pause_s: Option<f32>,
         denoise: String,
+        /// Сработавшая защита от повторов (журнал чанков), None — без
+        /// перегенерации.
+        repeat_note: Option<String>,
         pcm: Vec<f32>,
     },
     /// Канал закрыт (процесс умер/завершился) с диагностикой причины.
@@ -1396,6 +1405,7 @@ pub fn connect_child(server: PipeServer, child: std::process::Child) -> Result<S
                         pause_s,
                         denoise,
                         samples,
+                        repeat_note,
                         ..
                     } = ev
                     {
@@ -1433,6 +1443,7 @@ pub fn connect_child(server: PipeServer, child: std::process::Child) -> Result<S
                                 index,
                                 pause_s,
                                 denoise,
+                                repeat_note,
                                 pcm,
                             })
                             .is_err()
@@ -2578,10 +2589,71 @@ mod tests {
             },
             Ev::Stopped { worker: 1 },
             Ev::Exiting,
+            // G6.7+: ChunkDone с заметкой о перегенерации (защита от
+            // повторов) — обязательное поле кадра после расширения
+            Ev::ChunkDone {
+                worker: 1,
+                pos: 0,
+                index: 2,
+                pause_s: Some(0.5),
+                denoise: "off".into(),
+                samples: 3,
+                repeat_note: Some(
+                    "защита от повторов: EOS не сработал (4.9 с при лимите 4.8 с), \
+перегенерация с новым шумом (3.1 с)"
+                        .into(),
+                ),
+                pcm: None, // pcm в JSON не сериализуется (serde-skip)
+            },
         ]
     }
 
     // ---------------------------- протокол ----------------------------
+
+    /// Кадр ChunkDone с заметкой о перегенерации: repeat_note переживает
+    /// JSON round-trip; кадр БЕЗ поля (старый формат) читается как None —
+    /// serde(default), а не ошибка.
+    #[test]
+    fn chunk_done_repeat_note_round_trip() {
+        let note = "защита от повторов: EOS не сработал (10.7 с при лимите 10.7 с), \
+перегенерация с новым шумом (6.9 с)";
+        let ev = Ev::ChunkDone {
+            worker: 2,
+            pos: 1,
+            index: 7,
+            pause_s: None,
+            denoise: "off".into(),
+            samples: 0,
+            repeat_note: Some(note.into()),
+            pcm: None,
+        };
+        let v = ev_to_value(&ev).unwrap();
+        let back: Ev = serde_json::from_value(v).unwrap();
+        match back {
+            Ev::ChunkDone {
+                repeat_note: Some(got),
+                ..
+            } => assert_eq!(got, note),
+            other => panic!("не тот вариант: {other:?}"),
+        }
+        // кадр старого формата (без repeat_note) — читается, поле None
+        let legacy = serde_json::json!({
+            "ev": "chunk_done",
+            "worker": 0, "pos": 0, "index": 1,
+            "pause_s": null, "denoise": "off", "samples": 2
+        });
+        let back: Ev = serde_json::from_value(legacy).unwrap();
+        assert!(
+            matches!(
+                back,
+                Ev::ChunkDone {
+                    repeat_note: None,
+                    ..
+                }
+            ),
+            "отсутствующее repeat_note должно читаться как None"
+        );
+    }
 
     /// Сообщения протокола переживают JSON round-trip: кадрирование устойчиво
     /// к путям с кириллицей/пробелами и вложенным структурам FileReport.

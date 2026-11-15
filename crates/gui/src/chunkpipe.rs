@@ -26,13 +26,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use crate::hybrid::denoise_from_tag;
 use app_core::pipeline::DenoiseReport;
 use app_core::pipeline::{build_file_tasks, PipelineOptions, RunStatus, StreamOutcome};
 use app_core::sink::make_sink_with_overwrite;
 use shtorm_engine::POCKET_RATE;
 
 use crate::batch::{FileReport, FileStatus};
-use crate::hybrid::{denoise_from_tag, send_cmd, ChildEvent, Cmd, Ev, HybridJob, SpawnedChild};
+use crate::hybrid::{send_cmd, ChildEvent, Cmd, Ev, HybridJob, SpawnedChild};
 use crate::job::{output_format, JobConfig, JobEvent};
 use crate::settings::GuiSettings;
 
@@ -567,6 +568,10 @@ fn run_one_file(
     let mut next_assign: u64 = 0;
     let mut next_emit: u64 = 0;
     let mut buffer: HashMap<u64, Buffered> = HashMap::new();
+    // строки журнала чанков: тексты из плана, метрики собирает диспетчер
+    // (воркер/время от выдачи до готовности/заметка о перегенерации)
+    let mut log_rows: Vec<Option<app_core::pipeline::ChunkLogRow>> = vec![None; tasks.len()];
+    let mut assigned_at: HashMap<u64, (std::time::Instant, usize)> = HashMap::new();
     let mut file_err: Option<String> = None;
     let mut sink_err: Option<String> = None;
     let mut done_count = 0usize;
@@ -615,6 +620,7 @@ fn run_one_file(
                 Some(Ok(())) => {
                     workers_local_busy[wi] = Some(task.index);
                     workers[wi].busy = Some(task.index);
+                    assigned_at.insert(task.index, (Instant::now(), w_wid));
                     last_seen[w_ci] = Instant::now();
                     next_assign += 1;
                 }
@@ -664,6 +670,7 @@ fn run_one_file(
                         index,
                         pause_s,
                         denoise: tag,
+                        repeat_note,
                         pcm,
                     } => {
                         if let Some(wi) = workers.iter().position(|w| w.ci == ci && w.wid == worker)
@@ -677,6 +684,11 @@ fn run_one_file(
                         if file_err.is_some() || sink_err.is_some() {
                             continue; // файл уже остановлен — результат не нужен
                         }
+                        let (ms, row_worker) = assigned_at
+                            .remove(&index)
+                            .map(|(t0, wid)| (t0.elapsed().as_millis(), wid))
+                            .unwrap_or((0, worker));
+                        let pcm_len = pcm.len();
                         buffer.insert(
                             index,
                             Buffered {
@@ -685,6 +697,24 @@ fn run_one_file(
                                 denoise: tag.clone(),
                             },
                         );
+                        let text = file_plan
+                            .texts
+                            .get(index as usize)
+                            .cloned()
+                            .unwrap_or_default();
+                        let idx = index as usize;
+                        if let Some(slot) = log_rows.get_mut(idx) {
+                            *slot = Some(app_core::pipeline::ChunkLogRow {
+                                index: idx,
+                                text,
+                                worker_id: Some(row_worker),
+                                ms: Some(ms),
+                                denoise: denoise_from_tag(&tag),
+                                speech_samples: pcm_len,
+                                pause_s: tasks.get(idx).map(|t| t.pause_s).unwrap_or(pause_s),
+                                repeat_note,
+                            });
+                        }
                         // упорядоченная выдача в sink (строго по индексам)
                         while let Some(b) = buffer.remove(&next_emit) {
                             match denoise_from_tag(&b.denoise) {
@@ -843,7 +873,12 @@ fn run_one_file(
         text: text.clone(),
         out_path: job.out.clone(),
     };
-    let speech_samples: u64 = 0; // детальные строки журнала чанков недоступны у диспетчера
+    // Строки журнала чанков собирает диспетчер: тексты из плана,
+    // воркер/время — от выдачи команды до готовности чанка (включает IPC,
+    // но доминирует синтез в дочернем процессе), денойз/заметка о
+    // перегенерации — из кадра ChunkDone
+    let log_rows: Vec<_> = log_rows.into_iter().flatten().collect();
+    let speech_samples: u64 = log_rows.iter().map(|r| r.speech_samples as u64).sum();
     let outcome_like = |status: RunStatus, path: Option<std::path::PathBuf>| StreamOutcome {
         status,
         path,
@@ -858,7 +893,7 @@ fn run_one_file(
         speech_samples,
         pause_samples: 0,
         denoise_report: denoise.clone(),
-        chunks: Vec::new(),
+        chunks: log_rows.clone(),
         plan_notes: file_plan.notes.clone(),
     };
     let res = if let Some(err) = file_err.or(sink_err) {
@@ -933,7 +968,7 @@ fn run_one_file(
 
 // — Публичные реэкспорты/обёртки (модульная граница без цикличных зависимостей) —
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::hybrid::{spawn_child_via_test_harness, ChildJobGuard};
@@ -985,6 +1020,7 @@ mod tests {
     fn fake_settings(out_root: &Path) -> GuiSettings {
         GuiSettings {
             out_dir: out_root.display().to_string(),
+            chunk_log: true, // журнал чанков пишется и из чанк-конвейера
             ..Default::default()
         }
     }
@@ -1104,6 +1140,37 @@ mod tests {
                 started_k > done_k,
                 "файл {} начался ({started_k}) до терминального завершения {k} ({done_k})",
                 k + 1
+            );
+        }
+        // журнал чанков P>1: строки чанков собирает диспетчер (тексты из
+        // плана, воркер/время/заметка о перегенерации — из кадра ChunkDone)
+        for i in 0..4usize {
+            let log = std::fs::read_to_string(out_root.join(format!("f{i}_log.txt")))
+                .unwrap_or_else(|e| panic!("лог файла {i} не прочитан: {e}"));
+            assert!(
+                log.contains("[1] Предложение номер 0"),
+                "нет строки первого чанка в логе файла {i}"
+            );
+            // число строк чанков и строк метрик совпадает с шапкой «чанков: N»
+            let declared: usize = log
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("Формат: ").and_then(|r| {
+                        r.split("чанков: ")
+                            .nth(1)
+                            .and_then(|n| n.trim().parse().ok())
+                    })
+                })
+                .unwrap_or_else(|| panic!("нет шапки «чанков: N» в логе файла {i}"));
+            let text_rows = log.lines().filter(|l| l.starts_with('[')).count();
+            let metric_rows = log.lines().filter(|l| l.contains("-> воркер ")).count();
+            assert_eq!(
+                text_rows, declared,
+                "файл {i}: строк чанков {text_rows}, заявлено {declared}"
+            );
+            assert_eq!(
+                metric_rows, declared,
+                "файл {i}: строк метрик {metric_rows}, заявлено {declared}"
             );
         }
         // фазы каждого файла: Gen < Fin < Pub <= Done

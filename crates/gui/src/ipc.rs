@@ -1315,7 +1315,15 @@ mod imp {
                             sndbuf: (buffer_bytes > 0).then_some(buffer_bytes),
                         });
                     }
-                    Err(e) if e.raw_os_error() == Some(libc::EADDRINUSE) => continue,
+                    // занято живым сокетом (EADDRINUSE) или остался осевший
+                    // файл от прошлого процесса (на macOS bind по существующему
+                    // пути возвращает EEXIST) — следующая попытка с новым суффиксом
+                    Err(e)
+                        if e.raw_os_error() == Some(libc::EADDRINUSE)
+                            || e.raw_os_error() == Some(libc::EEXIST) =>
+                    {
+                        continue
+                    }
                     Err(e) => return Err(e),
                 }
             }
