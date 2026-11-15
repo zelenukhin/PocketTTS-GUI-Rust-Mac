@@ -36,6 +36,17 @@ fn eos_tail_label(t: shtorm_engine::EosTail) -> String {
     }
 }
 
+/// Версия приложения для отображения пользователю (заголовок нативного
+/// окна в main.rs и шапка внутри окна здесь). Единый источник — правки
+/// версии только здесь; Info.plist сборки использует свою строку
+/// `VERSION` в tools/build-app-bundle.sh (поддерживать синхронно).
+pub const APP_VERSION: &str = "1.1";
+
+/// Заголовок приложения с версией (единый формат для всех мест).
+pub fn app_display_title() -> String {
+    format!("PocketTTS-GUI-Rust v{APP_VERSION}")
+}
+
 /// Точная семантика хвоста EOS — по фактической проверке счётчика движка
 /// (тест eos_gate_counts_frames_including_detection_frame): кадр
 /// срабатывания EOS входит в счёт.
@@ -2010,7 +2021,7 @@ impl ShtormApp {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("PocketTTS-GUI-Rust v1.0")
+                    egui::RichText::new(crate::app::app_display_title())
                         .heading()
                         .strong(),
                 );
