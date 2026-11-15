@@ -225,7 +225,7 @@ impl ShtormApp {
         // Прежнее имя конфига ищем в том же каталоге (продакшн — каталог exe,
         // «рядом со старым EXE или новым EXE» — это один и тот же каталог).
         let legacy_path = conf_path.with_file_name(LEGACY_SETTINGS_FILE);
-        let (settings, settings_load, note, snapshot) = match load_settings(&conf_path) {
+        let (mut settings, settings_load, mut note, snapshot) = match load_settings(&conf_path) {
             Ok(s) => {
                 let snapshot = serde_json::to_string_pretty(&s).unwrap_or_default();
                 (
@@ -269,16 +269,67 @@ impl ShtormApp {
                         ),
                     }
                 }
-                // Прежнего файла тоже нет — первый запуск.
-                Err(_) if !legacy_path.exists() => (
-                    GuiSettings::default(),
-                    SettingsLoadState::FirstRun,
-                    format!(
-                        "настройки не найдены — значения по умолчанию (сохранятся при закрытии): {}",
-                        conf_path.display()
-                    ),
-                    String::new(),
-                ),
+                // Прежнего файла нет — портативная схема хранения (bundle:
+                // конфиг рядом с exe до перехода на Application Support).
+                // Читается как кандидат миграции; пишется ТОЛЬКО новый
+                // конфиг, портативный файл не изменяется.
+                Err(_) if !legacy_path.exists() => {
+                    let portable = crate::settings::exe_portable_settings_path();
+                    if portable.exists() && portable != conf_path {
+                        match load_settings(&portable) {
+                            Ok(s) => {
+                                let snapshot = serde_json::to_string_pretty(&s).unwrap_or_default();
+                                match save_settings(&s, &conf_path) {
+                                    Ok(()) => (
+                                        s,
+                                        SettingsLoadState::Loaded,
+                                        format!(
+                                            "настройки перенесены из прежнего портативного \
+                                             конфига {} в {}; прежний файл оставлен без \
+                                             изменений",
+                                            portable.display(),
+                                            conf_path.display()
+                                        ),
+                                        snapshot,
+                                    ),
+                                    Err(e) => (
+                                        s,
+                                        SettingsLoadState::Loaded,
+                                        format!(
+                                            "настройки прочитаны из прежнего портативного \
+                                             конфига {}, но перенос в {} не выполнен ({e:#}); \
+                                             попытка будет повторена при сохранении/закрытии",
+                                            portable.display(),
+                                            conf_path.display()
+                                        ),
+                                        String::new(),
+                                    ),
+                                }
+                            }
+                            Err(e) => (
+                                GuiSettings::default(),
+                                SettingsLoadState::Unreadable,
+                                format!(
+                                    "прежний портативный конфиг не прочитан ({e:#}); файл не \
+                                     будет перезаписан автоматически: {}",
+                                    portable.display()
+                                ),
+                                String::new(),
+                            ),
+                        }
+                    } else {
+                        (
+                            GuiSettings::default(),
+                            SettingsLoadState::FirstRun,
+                            format!(
+                                "настройки не найдены — значения по умолчанию (сохранятся при \
+                                 закрытии): {}",
+                                conf_path.display()
+                            ),
+                            String::new(),
+                        )
+                    }
+                }
                 // Прежний конфиг существует, но не читается: та же защитная
                 // политика Unreadable — автоматически ничего не перезаписывать.
                 Err(e) => (
@@ -303,6 +354,14 @@ impl ShtormApp {
                 String::new(),
             ),
         };
+        // macOS .app bundle: runtime-дефолты поверх загруженного конфига
+        // (прежний относительный дефолт `output` → Documents/…/Output;
+        // явные пользовательские пути не трогаются). Снимок конфига при
+        // этом не пересчитывается: отличие от снимка гарантирует автосейв
+        // при закрытии — миграция дефолта сохранится в новый конфиг.
+        if crate::settings::apply_bundle_runtime_defaults(&mut settings) {
+            note = format!("{note}; выходной каталог по умолчанию перенесён в Documents");
+        }
         // G5.2 (визуальный контроль): ни один кадр ещё не нарисован — если
         // пометить тему «применённой» здесь, update() никогда не вызовет
         // set_visuals и приложение стартует со светлым дефолтом eframe даже
@@ -912,6 +971,11 @@ impl ShtormApp {
 
         // ---- Источник и голос ----
         let batch = s.batch;
+        // Стартовый каталог диалога при ПУСТОМ поле — пользовательский
+        // Documents (никогда не внутри .app и не служебные каталоги)
+        let text_empty = s.text_file.trim().is_empty();
+        let voice_empty = s.voice_wav.trim().is_empty();
+        let start_docs = crate::platform::documents_dir();
         let resp = egui::CollapsingHeader::new(egui::RichText::new("Источник и голос").heading().strong())
             .open(Some(s.source_open))
             .show(ui, |ui| {
@@ -929,10 +993,15 @@ impl ShtormApp {
                                 .set_title("Выберите каталог с .txt/.md/.log")
                                 .pick_folder()
                         } else {
-                            rfd::FileDialog::new()
+                            let mut dlg = rfd::FileDialog::new()
                                 .set_title("Выберите текстовый файл")
-                                .add_filter("Текст", &["txt", "md", "log"])
-                                .pick_file()
+                                .add_filter("Текст", &["txt", "md", "log"]);
+                            if text_empty {
+                                if let Some(doc) = &start_docs {
+                                    dlg = dlg.set_directory(doc);
+                                }
+                            }
+                            dlg.pick_file()
                         }
                     },
                 );
@@ -941,17 +1010,25 @@ impl ShtormApp {
                         ui,
                         "Рекурсивно .txt/.md/.log без символических ссылок; выходная папка исключается.",
                     );
+                } else if text_empty {
+                    hint(ui, "Нажмите «Обзор…» и выберите текстовый файл (.txt/.md/.log).");
                 }
                 path_row(ui, "WAV-голос:", &mut s.voice_wav, || {
-                    rfd::FileDialog::new()
+                    let mut dlg = rfd::FileDialog::new()
                         .set_title("Выберите WAV-голос (1–30 с чистой речи)")
-                        .add_filter("WAV", &["wav"])
-                        .pick_file()
+                        .add_filter("WAV", &["wav"]);
+                    if voice_empty {
+                        if let Some(doc) = &start_docs {
+                            dlg = dlg.set_directory(doc);
+                        }
+                    }
+                    dlg.pick_file()
                 });
-                hint(
-                    ui,
-                    "Голосовой референс: поддерживается WAV.",
-                );
+                if voice_empty {
+                    hint(ui, "Нажмите «Обзор…» и выберите референсный WAV (1–30 с чистой речи).");
+                } else {
+                    hint(ui, "Голосовой референс: поддерживается WAV.");
+                }
             });
         header_clicked(&resp, &mut s.source_open);
         ui.add_space(8.0);

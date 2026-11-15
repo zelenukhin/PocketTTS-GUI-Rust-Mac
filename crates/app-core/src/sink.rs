@@ -167,9 +167,9 @@ pub fn encoder_args(format: OutputFormat, preset: &str) -> Result<Vec<String>> {
     }
 }
 
-/// Найти ffmpeg: явный путь → рядом с exe → `<exe>/ffmpeg/ffmpeg.exe`
-/// (портативная сборка) → `../ffmpeg` → PATH. Ошибочный путь — понятная
-/// ошибка (без тихого фолбэка).
+/// Найти ffmpeg: явный путь → рядом с exe (в т.ч. `ffmpeg` внутри .app
+/// bundle: Contents/MacOS/ffmpeg) → `<exe>/ffmpeg/ffmpeg.exe` → `../ffmpeg`
+/// → PATH. Ошибочный путь — понятная ошибка (без тихого фолбэка).
 pub fn resolve_ffmpeg(explicit: Option<&Path>) -> Result<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = explicit {
@@ -177,6 +177,10 @@ pub fn resolve_ffmpeg(explicit: Option<&Path>) -> Result<PathBuf> {
     } else {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
+                // macOS/bundle: исполняемый файл `ffmpeg` рядом с exe
+                // (Contents/MacOS/ffmpeg автономного .app)
+                #[cfg(not(windows))]
+                candidates.push(dir.join("ffmpeg"));
                 candidates.push(dir.join("ffmpeg.exe"));
                 candidates.push(dir.join("ffmpeg").join("ffmpeg.exe"));
                 if let Some(parent) = dir.parent() {

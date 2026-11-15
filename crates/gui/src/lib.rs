@@ -8,6 +8,7 @@ pub mod cli;
 pub mod hybrid;
 pub mod ipc;
 pub mod job;
+pub mod platform;
 pub mod resources;
 pub mod settings;
 pub mod window;

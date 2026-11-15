@@ -3,10 +3,13 @@
 //! Приоритет:
 //! 1. явный путь пользователя (абсолютный; относительный трактуется от
 //!    каталога exe, а не от текущего рабочего каталога/ярлыка);
-//! 2. подкаталоги портативного дистрибутива рядом с exe:
+//! 2. `.app` bundle (macOS): `Contents/Resources/models`,
+//!    `Contents/Frameworks/libonnxruntime.dylib` — только они, без
+//!    dev-каталогов машины разработчика;
+//! 3. подкаталоги портативного дистрибутива рядом с exe:
 //!    `models/`, `onnxruntime/`, `ffmpeg/`;
-//! 3. каталоги проекта (`Cargo.toml` + `deps/`) — только режим разработки;
-//! 4. существующий документированный fallback (dev-модели).
+//! 4. каталоги проекта (`Cargo.toml` + `deps/`) — только режим разработки;
+//! 5. существующий документированный fallback (dev-модели).
 //!
 //! Портативный режим НЕ требует `Cargo.toml` и не зависит от CWD.
 
@@ -63,8 +66,18 @@ pub fn find_project_root() -> Option<PathBuf> {
 const DEV_ONNX_FALLBACK: &str = r"C:\Users\<user>\Downloads\pocket_tts_android\build\onnx";
 
 /// Каталоги, где может лежать база ONNX-моделей (`ru-v2-fast|slow` внутри).
+/// Аргумент — КАТАЛОГ exe (не путь бинарника).
 fn model_base_candidates_for(exe: &Path) -> Vec<PathBuf> {
-    let mut v = vec![exe.join("models"), exe.join("onnx")];
+    let mut v = Vec::new();
+    // .app bundle: модели — встроенный ресурс Contents/Resources/models
+    // (первый приоритет; dev-каталоги машины разработчика в bundle НЕ ищем)
+    if let Some(contents) = crate::platform::bundle_contents_from_macos_dir(exe) {
+        v.push(contents.join("Resources").join("models"));
+        v.push(contents.join("MacOS").join("models"));
+        return v;
+    }
+    v.push(exe.join("models"));
+    v.push(exe.join("onnx"));
     if let Some(parent) = exe.parent() {
         v.push(parent.join("models"));
         v.push(parent.join("onnx"));
@@ -156,7 +169,16 @@ fn ort_candidates(root: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
     // deps/onnxruntime/lib (архив onnxruntime-osx-arm64-*.tgz).
     #[cfg(not(windows))]
     {
-        vec![
+        let mut v = Vec::new();
+        // .app bundle: Contents/Frameworks/libonnxruntime.dylib — первый
+        // приоритет (вне bundle candidate не существует и никому не мешает)
+        if let Some(contents) = crate::platform::bundle_contents_from_macos_dir(root) {
+            v.push((
+                contents.join("Frameworks").join("libonnxruntime.dylib"),
+                vec![],
+            ));
+        }
+        v.extend([
             (
                 root.join("onnxruntime")
                     .join("cpu")
@@ -180,7 +202,8 @@ fn ort_candidates(root: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
                     .join("libonnxruntime.dylib"),
                 vec![],
             ),
-        ]
+        ]);
+        v
     }
     #[cfg(windows)]
     {
@@ -236,15 +259,19 @@ pub fn resolve_ort_dylib_in(root: &Path, s: &GuiSettings) -> Result<(PathBuf, Ve
 
 /// ORT для запуска: exe-портативные каталоги, затем корень проекта (dev).
 /// `Cargo.toml`/CWD для портативного режима не обязательны.
+/// В .app bundle используется ТОЛЬКО bundle (`Contents/Frameworks`) —
+/// dev-машина разработчика не может быть неявным источником библиотеки.
 pub fn resolve_ort_dylib(s: &GuiSettings) -> Result<(PathBuf, Vec<PathBuf>)> {
     let explicit = s.ort_cpu_dll.trim();
     if !explicit.is_empty() {
         return resolve_ort_dylib_in(&exe_dir(), s);
     }
     let mut roots = vec![exe_dir()];
-    if let Some(dev) = find_project_root() {
-        if !roots.iter().any(|r| same_path(r, &dev)) {
-            roots.push(dev);
+    if !crate::platform::is_app_bundle() {
+        if let Some(dev) = find_project_root() {
+            if !roots.iter().any(|r| same_path(r, &dev)) {
+                roots.push(dev);
+            }
         }
     }
     let mut candidates = Vec::new();
@@ -366,5 +393,79 @@ mod tests {
         };
         let err = resolve_ort_dylib_in(&tmpdir("no_root"), &s).unwrap_err();
         assert!(format!("{err:#}").contains("не найден"), "{err:#}");
+    }
+
+    /// .app bundle: кандидаты моделей — ТОЛЬКО Contents/Resources/models
+    /// (dev-каталоги и Windows-fallback в bundle не попадают). Аргумент —
+    /// каталог exe (как в продакшне `exe_dir()`).
+    #[test]
+    fn model_base_candidates_app_bundle_layout() {
+        let base = tmpdir("appbundle");
+        let exe_dir = base
+            .join("PocketTTS-GUI-Rust.app")
+            .join("Contents")
+            .join("MacOS");
+        let cands = model_base_candidates_for(&exe_dir);
+        assert_eq!(cands.len(), 2, "{cands:?}");
+        assert_eq!(
+            cands[0],
+            base.join("PocketTTS-GUI-Rust.app")
+                .join("Contents")
+                .join("Resources")
+                .join("models")
+        );
+        assert!(cands.iter().all(|c| c.starts_with(&base)), "{cands:?}");
+    }
+
+    /// .app bundle: resolve_model_base_at находит встроенные модели, даже
+    /// если рядом с exe их нет (Resources — первое место поиска).
+    #[test]
+    fn model_base_resolves_bundle_resources_first() {
+        let base = tmpdir("appbundle2");
+        let exe_dir = base.join("App.app").join("Contents").join("MacOS");
+        touch(
+            &base
+                .join("App.app")
+                .join("Contents")
+                .join("Resources")
+                .join("models")
+                .join("ru-v2-fast")
+                .join("flow_lm_main.onnx"),
+        );
+        let s = GuiSettings {
+            model: ModelChoice::Fast,
+            ..Default::default()
+        };
+        let found = resolve_model_base_at(&exe_dir, &s).unwrap();
+        assert_eq!(
+            found,
+            base.join("App.app")
+                .join("Contents")
+                .join("Resources")
+                .join("models")
+        );
+    }
+
+    /// .app bundle: ORT-кандидат — Contents/Frameworks/libonnxruntime.dylib
+    /// (на macOS; проверяется первым).
+    #[test]
+    #[cfg(not(windows))]
+    fn ort_candidates_app_bundle_frameworks() {
+        let base = tmpdir("appbundle_ort");
+        let exe_dir = base.join("App.app").join("Contents").join("MacOS");
+        let cands = ort_candidates(&exe_dir);
+        assert_eq!(
+            cands[0].0,
+            base.join("App.app")
+                .join("Contents")
+                .join("Frameworks")
+                .join("libonnxruntime.dylib")
+        );
+        // resolve по этому кандидату работает без dev-раскладки
+        touch(&cands[0].0);
+        let s = GuiSettings::default();
+        let (dll, prepend) = resolve_ort_dylib_in(&exe_dir, &s).unwrap();
+        assert_eq!(dll, cands[0].0);
+        assert!(prepend.is_empty());
     }
 }

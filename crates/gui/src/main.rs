@@ -105,16 +105,13 @@ fn main() -> eframe::Result<()> {
         CliCommand::PortableSelftestBatch => std::process::exit(portable_selftest(&args, true)),
         CliCommand::PortableSelftestCancel => std::process::exit(portable_selftest_cancel(&args)),
         CliCommand::PortableSelftestHybrid => std::process::exit(portable_selftest_hybrid(&args)),
-        // G6.2: внутренний worker-процесс гибридного пула. Окно НЕ
-        // открывается: выход до eframe::run_native, конфигурация — по IPC.
-        #[cfg(windows)]
+        // G6.2: внутренний worker-процесс гибридного/чанк-конвейера. Окно
+        // НЕ открывается: выход до eframe::run_native, конфигурация — по
+        // IPC (доменные сокеты AF_UNIX на macOS). До bundle-этапа режим на
+        // macOS был ошибочно отключён (exit 2), хотя worker_main/IPC
+        // кроссплатформенны и работают в тестах через child-entry.
         CliCommand::InternalBatchWorker(pipe) => {
             std::process::exit(pockettts_gui_rust::hybrid::worker_main(&pipe))
-        }
-        #[cfg(not(windows))]
-        CliCommand::InternalBatchWorker(_) => {
-            eprintln!("ВНУТРЕННИЙ WORKER: поддерживается только на Windows");
-            std::process::exit(2);
         }
     }
 
@@ -161,19 +158,31 @@ fn nanos() -> u128 {
 
 fn load_portable_settings() -> Result<GuiSettings, String> {
     let path = settings_path();
-    if path.is_file() {
-        load_settings(&path).map_err(|e| format!("настройки {}: {e:#}", path.display()))
+    let mut s = if path.is_file() {
+        load_settings(&path).map_err(|e| format!("настройки {}: {e:#}", path.display()))?
     } else {
         // G6.5: нового конфига нет — диагностика может читать прежний файл
         // (только чтение; миграцию выполняет GUI при старте). Повреждённый
         // прежний конфиг — честная ошибка, дефолты молча не подставляем.
+        // Bundle: дополнительно проверяется портативный конфиг рядом с exe
+        // (прошлая схема хранения), тоже только чтение.
         let legacy = legacy_settings_path();
         if legacy.is_file() {
-            load_settings(&legacy).map_err(|e| format!("настройки {}: {e:#}", legacy.display()))
+            load_settings(&legacy).map_err(|e| format!("настройки {}: {e:#}", legacy.display()))?
         } else {
-            Ok(GuiSettings::default())
+            let portable = pockettts_gui_rust::settings::exe_portable_settings_path();
+            if portable.is_file() && portable != path {
+                load_settings(&portable)
+                    .map_err(|e| format!("настройки {}: {e:#}", portable.display()))?
+            } else {
+                GuiSettings::default()
+            }
         }
-    }
+    };
+    // Bundle runtime-дефолты (Documents вместо относительного `output`,
+    // который в .app разрешался бы внутрь Contents/MacOS)
+    let _ = pockettts_gui_rust::settings::apply_bundle_runtime_defaults(&mut s);
+    Ok(s)
 }
 
 fn apply_overrides(s: &mut GuiSettings, args: &[String]) {

@@ -1,11 +1,16 @@
-//! Настройки GUI (G1/G5/G6.5): собственный JSON (`PocketTTS-GUI-Rust.json`
-//! рядом с exe), round-trip с сохранением неизвестных ключей, безопасная
-//! атомарная запись (unique tmp + MoveFileExW REPLACE — старый файл не
-//! разрушается при сбое сериализации). Импорт из Python-GUI удалён в G5:
-//! приложение читает только собственный конфиг. G6.5 (переименование
-//! приложения): одноразовая миграция настроек из прежнего имени файла
-//! `shtorm_gui_settings.json` — старый файл только читается и никогда не
-//! удаляется/не изменяется автоматически.
+//! Настройки GUI (G1/G5/G6.5): собственный JSON (`PocketTTS-GUI-Rust.json`),
+//! round-trip с сохранением неизвестных ключей, безопасная атомарная запись
+//! (unique tmp + атомарная замена — старый файл не разрушается при сбое
+//! сериализации). Импорт из Python-GUI удалён в G5: приложение читает только
+//! собственный конфиг. G6.5 (переименование приложения): одноразовая
+//! миграция настроек из прежнего имени файла `shtorm_gui_settings.json` —
+//! старый файл только читается и никогда не удаляется/не изменяется
+//! автоматически.
+//!
+//! Размещение конфига: `.app` bundle — `~/Library/Application
+//! Support/PocketTTS-GUI-Rust/` (внутрь bundle ничего не пишется;
+//! портативный конфиг рядом с exe читается как кандидат миграции);
+//! dev-запуск — рядом с exe, как раньше.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -628,8 +633,20 @@ pub const SETTINGS_FILE: &str = "PocketTTS-GUI-Rust.json";
 /// ТОЛЬКО для чтения при миграции; автоматически не удаляется и не меняется.
 pub const LEGACY_SETTINGS_FILE: &str = "shtorm_gui_settings.json";
 
-/// Путь собственного конфига: рядом с exe (портативный стиль).
+/// Путь собственного конфига.
+///
+/// Два режима (см. platform.rs):
+/// - `.app` bundle — `~/Library/Application Support/PocketTTS-GUI-Rust/`
+///   (внутрь bundle ничего не пишется; каталог создаётся при первом
+///   обращении);
+/// - разработческий запуск из target/release — рядом с exe, как раньше
+///   (портативный стиль; поведение dev-машины не меняется).
 pub fn settings_path() -> PathBuf {
+    if crate::platform::is_app_bundle() {
+        if let Some(dir) = crate::platform::app_support_dir() {
+            return dir.join(SETTINGS_FILE);
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(SETTINGS_FILE)))
@@ -640,10 +657,64 @@ pub fn settings_path() -> PathBuf {
 /// каталог, что и новый конфиг. Читается один раз при старте, если нового
 /// файла ещё нет.
 pub fn legacy_settings_path() -> PathBuf {
+    if crate::platform::is_app_bundle() {
+        if let Some(dir) = crate::platform::app_support_dir() {
+            return dir.join(LEGACY_SETTINGS_FILE);
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(LEGACY_SETTINGS_FILE)))
         .unwrap_or_else(|| PathBuf::from(LEGACY_SETTINGS_FILE))
+}
+
+/// Портативный конфиг рядом с exe (bundle-режим: `Contents/MacOS/…`).
+/// Читается ТОЛЬКО как дополнительный кандидат миграции (прошлая схема
+/// хранения «настройки рядом с бинарником»); никогда не пишется и не
+/// удаляется автоматически.
+pub fn exe_portable_settings_path() -> PathBuf {
+    crate::resources::exe_dir().join(SETTINGS_FILE)
+}
+
+/// Каталог результатов по умолчанию для bundle-режима:
+/// `~/Documents/PocketTTS-GUI-Rust/Output` (реальный Documents через
+/// системный API — перенаправление папок учтено). В dev-режиме возвращает
+/// None (остается прежний относительный `output`).
+pub fn default_output_dir() -> Option<PathBuf> {
+    crate::platform::default_output_dir()
+}
+
+/// Runtime-дефолты bundle-режима (применяются ПОСЛЕ загрузки конфига,
+/// до первого использования; сохраняются при первом автосейве):
+/// - выходной каталог: пусто или прежний относительный дефолт `output`
+///   (в bundle он разрешался бы ВНУТРЬ .app — запрещено) → Documents;
+///   ЯВНО выбранный пользователем абсолютный путь не трогается.
+fn apply_bundle_runtime_defaults_with(
+    bundle: bool,
+    doc_out: Option<&Path>,
+    s: &mut GuiSettings,
+) -> bool {
+    if !bundle {
+        return false;
+    }
+    let d = s.out_dir.trim();
+    if d.is_empty() || d == "output" {
+        if let Some(doc) = doc_out {
+            s.out_dir = doc.display().to_string();
+            return true;
+        }
+    }
+    false
+}
+
+/// Применить runtime-дефолты .app bundle к загруженным настройкам.
+/// Возвращает true, если настройки изменились (миграция дефолта).
+pub fn apply_bundle_runtime_defaults(s: &mut GuiSettings) -> bool {
+    apply_bundle_runtime_defaults_with(
+        crate::platform::is_app_bundle(),
+        default_output_dir().as_deref(),
+        s,
+    )
 }
 
 pub fn load_settings(path: &Path) -> Result<GuiSettings> {
@@ -1419,5 +1490,53 @@ mod tests {
         s.clamped();
         assert_eq!(s.eos_threshold, EosThresholdSetting::Fixed(20.0));
         assert_eq!(s.eos_tail_long, EosTail::Fixed(0), "0 — легальное значение");
+    }
+
+    // ============ bundle runtime-дефолты (macOS .app) ============
+
+    /// Bundle: прежний дефолт `output` и пусто → Documents; явный выбор
+    /// пользователя (абсолютный или иной относительный путь) не меняется.
+    #[test]
+    fn bundle_runtime_defaults_output_dir() {
+        let doc = PathBuf::from("/Users/тест/Documents/PocketTTS-GUI-Rust/Output");
+        // пусто → Documents
+        let mut s = GuiSettings {
+            out_dir: String::new(),
+            ..Default::default()
+        };
+        assert!(apply_bundle_runtime_defaults_with(true, Some(&doc), &mut s));
+        assert_eq!(s.out_dir, doc.display().to_string());
+        // прежний относительный дефолт → Documents (в bundle он разрешался
+        // бы внутрь Contents/MacOS)
+        let mut s = GuiSettings {
+            out_dir: "output".into(),
+            ..Default::default()
+        };
+        assert!(apply_bundle_runtime_defaults_with(true, Some(&doc), &mut s));
+        assert_eq!(s.out_dir, doc.display().to_string());
+        // явный пользовательский путь — неприкосновенен
+        for kept in ["/Users/тест/Audiobooks", "my_out", "  /Volumes/T7/out  "] {
+            let mut s = GuiSettings {
+                out_dir: kept.into(),
+                ..Default::default()
+            };
+            assert!(!apply_bundle_runtime_defaults_with(
+                true,
+                Some(&doc),
+                &mut s
+            ));
+            assert_eq!(s.out_dir, kept, "пользовательский путь изменён");
+        }
+        // dev-режим — никаких подстановок
+        let mut s = GuiSettings {
+            out_dir: "output".into(),
+            ..Default::default()
+        };
+        assert!(!apply_bundle_runtime_defaults_with(
+            false,
+            Some(&doc),
+            &mut s
+        ));
+        assert_eq!(s.out_dir, "output");
     }
 }
