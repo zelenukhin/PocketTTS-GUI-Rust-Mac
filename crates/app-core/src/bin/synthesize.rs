@@ -370,7 +370,8 @@ fn run() -> Result<ExitCode> {
             format: args.format.clone(),
             preset: args.mp3_preset.clone(),
         };
-        match write_chunk_log(&chunk_log_path, &outcome, &meta) {
+        // CLI публикует аудио без замены — журнал тоже только create_new
+        match write_chunk_log(&chunk_log_path, &outcome, &meta, false) {
             Ok(()) => println!("лог чанков: {}", chunk_log_path.display()),
             Err(e) => println!(
                 "⚠ АУДИО УСПЕШНО: {}\n⚠ ЖУРНАЛ ЧАНКОВ НЕ СОЗДАН: {} — {e}",

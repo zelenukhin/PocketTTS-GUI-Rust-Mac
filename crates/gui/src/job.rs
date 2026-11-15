@@ -2568,7 +2568,9 @@ pub(crate) fn finish_from_outcome(
             format: cfg.settings.format.label().to_string(),
             preset: cfg.settings.preset_for_format().to_string(),
         };
-        match write_chunk_log(&path, &o, &meta) {
+        // парный журнал следует судьбе аудио: при осознанной перезаписи
+        // (G5 overwrite_existing) старый журнал заменяется атомарно
+        match write_chunk_log(&path, &o, &meta, cfg.settings.overwrite_existing) {
             Ok(()) => chunk_log_path = Some(path),
             Err(e) => summary.push_str(&format!("; ВНИМАНИЕ: лог чанков не создан: {e:#}")),
         }

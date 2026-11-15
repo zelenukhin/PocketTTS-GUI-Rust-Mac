@@ -540,43 +540,51 @@ pub struct ChunkLogMeta {
     pub preset: String,
 }
 
-/// Файл журнала чанков (create_new — не перезаписываем чужие файлы);
-/// сбой журнала НЕ маскирует успешное аудио (ошибка возвращается вызывающему,
-/// который решает, как её показать).
+/// Файл журнала чанков. `replace_existing=false` — create_new (чужие файлы
+/// не трогаем). `replace_existing=true` — парный файл к аудио, которое в этом
+/// же прогоне осознанно заменено (G5 `overwrite_existing`): журнал пишется в
+/// уникальный черновик и атомарно заменяет старый (publish_replace), иначе
+/// при повторном прогоне в тот же итог журнал прошлого запуска оставался бы
+/// рядом с уже заменённым аудио и create_new падал с EEXIST. Сбой журнала НЕ
+/// маскирует успешное аудио (ошибка возвращается вызывающему).
 pub fn write_chunk_log(
     path: &std::path::Path,
     o: &StreamOutcome,
     meta: &ChunkLogMeta,
+    replace_existing: bool,
 ) -> Result<()> {
-    use std::io::Write;
-    let mut w = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let mut text = String::new();
+    write_chunk_log_text(&mut text, o, meta);
+    write_text_create_or_replace(path, &text, replace_existing)
         .map_err(|e| anyhow::anyhow!("создать {}: {e}", path.display()))?;
-    writeln!(w, "Лог чанков")?;
-    writeln!(
+    Ok(())
+}
+
+fn write_chunk_log_text(w: &mut String, o: &StreamOutcome, meta: &ChunkLogMeta) {
+    use std::fmt::Write;
+    let _ = writeln!(w, "Лог чанков");
+    let _ = writeln!(
         w,
         "Устройство: {}; воркеров: {}; base_seed: {}",
         meta.device, o.workers, o.base_seed
-    )?;
-    writeln!(
+    );
+    let _ = writeln!(
         w,
         "Формат: {} ({}); чанков: {}",
         meta.format,
         meta.preset,
         o.chunks.len()
-    )?;
-    writeln!(w, "Статус: {:?}", o.status)?;
-    writeln!(w, "Денойз: {}", o.denoise_report.summary())?;
+    );
+    let _ = writeln!(w, "Статус: {:?}", o.status);
+    let _ = writeln!(w, "Денойз: {}", o.denoise_report.summary());
     // G7: заметки плана (пропущенные чанки/сцены) — отдельные строки после
     // шапки, нумерацию чанков не сдвигают
     for note in &o.plan_notes {
-        writeln!(w, "{note}")?;
+        let _ = writeln!(w, "{note}");
     }
     for c in &o.chunks {
-        writeln!(w, "[{}] {}", c.index + 1, c.text)?;
-        writeln!(
+        let _ = writeln!(w, "[{}] {}", c.index + 1, c.text);
+        let _ = writeln!(
             w,
             "    -> воркер {}; {:.2} с генерации; речь {:.2} с; пауза {}; денойз {:?}",
             c.worker_id
@@ -588,9 +596,99 @@ pub fn write_chunk_log(
                 .map(|p| format!("{p:.2} с"))
                 .unwrap_or_else(|| "нет (конец файла)".into()),
             c.denoise
-        )?;
+        );
     }
-    Ok(())
+}
+
+/// Запись текста: create_new в целевой путь; при `replace` — в уникальный
+/// черновик + атомарная замена (publish_replace). Черновик при сбое замены
+/// сохраняется (диагностика) и указывается в ошибке.
+#[cfg(test)]
+mod chunk_log_tests {
+    use super::*;
+
+    fn sandbox(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "shtorm_chunklog_{}_{}_{}",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Повторный прогон в тот же итог с overwrite: журнал обязан замениться
+    /// (аудио в этом же прогоне заменено publish_replace), без EEXIST-предупреждения.
+    #[test]
+    fn replace_mode_overwrites_stale_log_atomically() {
+        let dir = sandbox("replace");
+        let log = dir.join("out_log.txt");
+        write_text_create_or_replace(&log, "первый прогон", false).unwrap();
+        assert!(
+            write_text_create_or_replace(&log, "первый прогон", false).is_err(),
+            "без replace существующий журнал не трогаем"
+        );
+        write_text_create_or_replace(&log, "второй прогон", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "второй прогон");
+        // черновиков не осталось
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "черновики замены удалены: {leftovers:?}"
+        );
+    }
+
+    /// Обычный режим: только create_new, содержимое не переписывается.
+    #[test]
+    fn no_replace_keeps_create_new_semantics() {
+        let dir = sandbox("noreplace");
+        let log = dir.join("out_log.txt");
+        write_text_create_or_replace(&log, "а", false).unwrap();
+        let err = write_text_create_or_replace(&log, "б", false).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "а");
+        assert!(
+            err.to_string().contains("File exists") || err.to_string().contains("exists"),
+            "ожидался EEXIST: {err}"
+        );
+    }
+}
+
+fn write_text_create_or_replace(path: &std::path::Path, text: &str, replace: bool) -> Result<()> {
+    use std::io::Write;
+    if !replace {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(text.as_bytes())?;
+        return Ok(());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{stem}.{nanos}.{}.tmp", std::process::id()));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+    }
+    // при сбое замены черновик не удаляем — содержимое журнала не теряется
+    audio_processing::stream::publish_replace(&tmp, path)
 }
 
 /// Итог потокового прогона: пути/статус/метрики, без аудио в памяти.
