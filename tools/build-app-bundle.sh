@@ -33,7 +33,7 @@ DIST="$REPO/dist"
 APP_NAME="PocketTTS-GUI-Rust"
 APP="$DIST/$APP_NAME.app"
 BUNDLE_ID="com.zelenukhin.pockettts-gui-rust"
-VERSION="1.0.0"
+VERSION="1.1.0"
 MIN_MACOS="13.0"
 
 BIN="$REPO/target/release/$APP_NAME"
