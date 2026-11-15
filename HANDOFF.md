@@ -1,13 +1,16 @@
 # HANDOFF.md — оперативный снимок проекта (читать первым вместе с AGENTS.md)
 
-- **Дата обновления**: 2026-11-15 (G7-macOS + fix журнала при перезаписи +
-  видимость перегенераций: say_chunk → SaidChunk{speech, repeat:
-  RepeatInfo{first_s, cap_s, final_s}}; воркер строит заметку дословно в
-  формате Python («защита от повторов: EOS не сработал (X с при лимите Y с),
-  перегенерация с новым шумом (Z с)») → ChunkAudio/ChunkTiming/ChunkLogRow →
-  отдельная строка в {имя}_log.txt после строки чанка; генерация побитово
-  не менялась (SHA-доказательство), clippy 0/319 тестов; коммиты 8a64b9b,
-  f2e33b5, 8f0ba2a
+- **Дата обновления**: 2026-11-15 (cuda-198ac30: CUDA ПОЛНОСТЬЮ удалена из
+  macOS-сборки — Device { Cpu }, io_states.rs/I/O-binding удалён, GUI без
+  селектора устройства/parallel_cuda/VRAM-префлайтов, CLI --device только
+  cpu, бинари ep_probe/diag_p2b2/diag_p2b3 и 5 CUDA-скриптов удалены,
+  nvidia-smi диагностика убрана; CPU-синтез побитово не изменился — SHA
+  двух E2E-прогонов до/после совпали (13d1b574…, 9a78c6e6…); clippy 0,
+  309 тестов. Мультипроцессный чанк-конвейер (P>1) сохранён. Ранее:
+  G7-macOS — TeraTTS Android chunking + фикс журнала при перезаписи +
+  видимость перегенераций в журнале чанков (say_chunk → SaidChunk, IPC
+  repeat_note); CoreML EP эксперименты; MLX/CoreML исследование —
+  research/apple_acceleration/RESULTS.md
 
 ## G6.7.1 — исправление GUI (текущий этап, малый фикс)
 

@@ -1,10 +1,9 @@
 # PocketTTS-GUI-Rust
 
-Нативное (Rust) приложение для Windows x64: движок Shtorm PocketTTS RU
-(ONNX) + GUI для синтеза аудиокниг. FP32 **и INT8**, CPU и NVIDIA CUDA,
-без Python/PyTorch в рантайме. Готовые сборки — в
-[Releases](https://github.com/zelenukhin/PocketTTS-GUI-Rust/releases)
-(портативные `v1.0 CPU` / `v1.0 GPU`, установки не требуют).
+Нативное (Rust) приложение для macOS (Apple Silicon): движок Shtorm
+PocketTTS RU (ONNX) + GUI для синтеза аудиокниг. FP32 **и INT8**, CPU
+(CoreML EP — опционально), без Python/PyTorch в рантайме. Windows-версия
+(включая CUDA) — отдельная ветка репозитория.
 
 ## Модели
 
@@ -16,10 +15,9 @@
 - **FP32** — режим по умолчанию, все пять графов FP32;
 - **INT8** — явный выбор в списке моделей (динамически-квантованные
   `flow_lm_main/flow_lm_flow/mimi_decoder` + FP32 `mimi_encoder/
-  text_conditioner`); на CPU быстрее FP32 на 25–32 % и вдвое легче по
-  памяти; на CUDA — экспериментальный режим (квантованные узлы идут на
-  CPU EP, ~2.7× медленнее FP32). Молчаливых переключений точности нет:
-  отсутствие INT8-графа — явная ошибка.
+  text_conditioner`); быстрее FP32 на 25–32 % и вдвое легче по памяти.
+  Молчаливых переключений точности нет: отсутствие INT8-графа — явная
+  ошибка.
 
 HuggingFace в рантайме не используется — модели загружаются локально.
 
@@ -42,15 +40,14 @@ HuggingFace в рантайме не используется — модели �
 
 ## Сборка из исходников
 
-Требуется Rust (stable, MSVC) и ONNX Runtime 1.23.2 (CPU и/или GPU DLL;
-`ORT_DYLIB_PATH` / авто-поиск `deps/ort-*` относительно корня).
+Требуется Rust (stable) и ONNX Runtime 1.23.2 (dylib;
+`ORT_DYLIB_PATH` / авто-поиск `deps/onnxruntime` относительно корня).
 
 ```powershell
 cargo build --release          # GUI: target\release\PocketTTS-GUI-Rust.exe
 cargo test                     # юнит + golden (без GPU)
-tools\smoke-cpu.ps1  -ModelDir <onnx\ru-v2-slow> -Voice <voice.wav>
-tools\smoke-cuda.ps1 -ModelDir <onnx\ru-v2-slow> -Voice <voice.wav>
-tools\build-portable.ps1 -?    # портативный комплект
+ORT_DYLIB_PATH=<…>/libonnxruntime.dylib cargo run --release --bin synthesize -- \
+    --model-dir <onnx/ru-v2-slow> --voice <voice.wav> --text-file <txt> --out out.wav
 ```
 
 ## Лицензия и происхождение

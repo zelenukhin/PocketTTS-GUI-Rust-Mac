@@ -13,18 +13,14 @@ GUI для Pocket-TTS на Rust; репозиторий —
 - Модели: **Shtorm-PocketTTS-RU v2 fast/slow** (ONNX, каталог
   `C:\Users\<user>\Downloads\pocket_tts_android\build\onnx\ru-v2-fast|slow`).
 - ONNX Runtime (`ort` 2.0.0-rc.11, load-dynamic, `ORT_DYLIB_PATH`),
-  CPU и NVIDIA CUDA (RTX 3060).
+  CPU (Apple Silicon; CUDA удалена из macOS-сборки).
 - **Точность графов (G6.3).** FP32 — исходный режим и значение по умолчанию
   (все пять графов FP32). INT8 — только ЯВНЫЙ выбор (варианты списка
   «Модель» Fast/Slow INT8): динамически-квантованные
   `flow_lm_main_int8/flow_lm_flow_int8/mimi_decoder_int8` + всегда-FP32
   `mimi_encoder/text_conditioner` (INT8-версий нет); молчаливое
   переключение точностей запрещено (отсутствие файла — явная ошибка).
-  INT8 быстрее на CPU (−25…−32%), но на CUDA — экспериментальный режим
-  (квант-узлы идут на CPU EP, ~2.7× медленнее FP32; предупреждение в GUI).
-  FP16/BF16/TF32 по-прежнему запрещены; CUDA: `use_tf32=0` всегда
-  (дефолт провайдера — включён, доказано; изоляция — фича `diag-tf32`,
-  в обычной сборке флага нет). Подробности — `docs/G6_3_INT8.md`.
+  FP16/BF16 запрещены. Подробности — `docs/G6_3_INT8.md`.
 - Не менять семантику EOS, seed, чанкования, пауз и синтеза без явного
   задания. Исправленный приоритет «конец абзаца > soft_break» в паузах —
   согласованная семантика (расхождение с Python задокументировано в
@@ -36,8 +32,9 @@ GUI для Pocket-TTS на Rust; репозиторий —
 
 - `crates/shtorm-engine` — ONNX-движок (порт teratts-android `pocket.rs`:
   BPE-токенизатор на чистом Rust, stateful-графы, EOS/анти-повторы,
-  `Device::{Cpu, Cuda}`; `denoise.rs` — DPDFNet; `dsp.rs` — trim/fade).
-  Файлы: `src/pocket.rs` (ядро), `src/denoise.rs`, `src/dsp.rs`.
+  `Device::Cpu` (единственное устройство — CUDA удалена); `denoise.rs` —
+  DPDFNet; `dsp.rs` — trim/fade). Файлы: `src/pocket.rs` (ядро),
+  `src/denoise.rs`, `src/dsp.rs`.
 - `crates/text-processing` — `chunking.rs` (порт `chunk_text`+
   `annotate_soft_breaks`+`terminate_bare_chunks`, golden 96 кейсов),
   `char_rules.rs` (порт `apply_char_rules`, golden 314), `pauses.rs`
@@ -110,7 +107,7 @@ GUI для Pocket-TTS на Rust; репозиторий —
   G5.1: `ensure_output_path_safe` ДО создания каталогов,
   `create_dir_all_no_reparse`, повторная валидация, семантика
   «создан/обновлён/пропущен/отменён/ошибка публикации»),
-  `resources.rs` (G4: единый exe-relative резолвер моделей/ORT CPU/CUDA/
+  `resources.rs` (G4: единый exe-relative резолвер моделей/ORT/
   ffmpeg; портативный комплект не требует Cargo.toml/CWD), `cli.rs`
   (G6.1.1: строгая диспетчеризация аргументов — неизвестный/повторный
   флаг или плохое значение опции завершает процесс кодом 2 с диагностикой
@@ -139,7 +136,7 @@ GUI для Pocket-TTS на Rust; репозиторий —
   новый каталог вне репозитория, без удалений, проверка размеров/SHA256,
   manifest; лицензии/notices, VC++ runtime, FFmpeg, FP32-модели.
 - `docs/` — SAFETY_AUDIT, GUI_PLAN, FEATURE_PARITY, NEXT_STEPS,
-  BENCHMARKS, ARCHITECTURE, CUDA_FEASIBILITY, PREPARATION_REPORT,
+  BENCHMARKS, ARCHITECTURE, PREPARATION_REPORT,
   G3_BATCH, PORTABLE_BUILD.
 - `tests/golden/` — chunking (96), char_rules (314), pauses (20).
   Генераторы: `tools/gen_*_golden.py` (venv-питон `C:\PocketTTS-GUI\venv`).
@@ -192,9 +189,9 @@ GUI для Pocket-TTS на Rust; репозиторий —
   не оставляет сирот). Дочерний процесс ПОВТОРНО проверяет безопасность
   пути результата перед записью. Таймаут постановки в очередь писателя
   ffmpeg — `STDIN_STALL_TIMEOUT` 5 с (4 одновременных ffmpeg под
-  CUDA-нагрузкой; зависший энкодер по-прежнему диагностируется).
+  нагрузкой; зависший энкодер по-прежнему диагностируется).
 - Не изменять: Python-проект `C:\PocketTTS-GUI`, системные настройки/PATH/
-  CUDA/профиль Windows/SSH/GPG/глобальные инструменты, модели Shtorm.
+  профиль/SSH/GPG/глобальные инструменты, модели Shtorm.
 - Перед значительными изменениями: `git status` чист + верифицированный
   резервный zip на NAS (`<NAS>\Temp2\ShtormTTS-Windows-
   backup-<hash>.zip`, CRC-проверка). Нет бэкапа — сначала создать.
@@ -209,10 +206,10 @@ GUI для Pocket-TTS на Rust; репозиторий —
 - Изменения — небольшими проверяемыми шагами; после каждого: `cargo fmt`,
   `cargo clippy --all-targets` (0 предупреждений — норма проекта),
   `cargo test` (все зелёные).
-- Изменения, затрагивающие синтез → короткие CPU/CUDA smoke
-  (`tools/smoke-cpu.ps1` / `smoke-cuda.ps1`; VRAM-дельта — признак GPU).
+- Изменения, затрагивающие синтез → короткий CPU smoke
+  (`tools/smoke-cpu.ps1`).
 - Golden-паритет с Python обязателен (генераторы идемпотентны, Python не
-  менять). Детерминизм: seed+индекс чанка, CPU/CUDA 1w≡2w — побитово.
+  менять). Детерминизм: seed+индекс чанка, 1w≡2w — побитово.
 - Историю Git не переписывать; логические этапы — отдельными коммитами.
 - Длительные бенчмарки/стрессы — только по явному заданию.
 - Логи/трассы/большие исходники не вставлять в ответы целиком: писать в
