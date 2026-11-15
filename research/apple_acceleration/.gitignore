@@ -1,0 +1,8 @@
+venv-coreml/
+venv-mlx/
+third_party/
+results/
+wav/
+__pycache__/
+*.mlpackage
+*.mlmodelc
