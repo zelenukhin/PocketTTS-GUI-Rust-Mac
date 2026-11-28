@@ -373,29 +373,53 @@ impl ShtormApp {
         if crate::settings::apply_bundle_runtime_defaults(&mut settings) {
             note = format!("{note}; выходной каталог по умолчанию перенесён в Documents");
         }
-        // G6.8: жёсткие аппаратные диапазоны применяются к загруженной
-        // конфигурации — перенос настроек с более мощного компьютера
-        // диагностируется в стартовой заметке (значения показываются
-        // пользователю, молчаливой подмены нет). Временная доступность
-        // RAM настройки НЕ уменьшает: RAM-допуск проверяется отдельно
-        // (предупреждением в GUI и повторно перед запуском).
-        let adjusted = settings.clamped();
+        // G6.8-FIX R6/R13: при загрузке зажимается ТОЛЬКО параллельная
+        // секция (перенос настроек с более мощного компьютера); прочие
+        // поля не переписываются самовольно — их значения остаются как в
+        // файле (исполнение всё равно использует зажатую копию в
+        // start_job, автосейв сохраняет прочитанное). Заметка — точный
+        // diff изменённых полей (включая T) в нейтральной формулировке,
+        // показывается и в журнале, не только в tooltip.
+        let par_before = settings.parallel_cpu;
+        let adjusted = settings.parallel_cpu.clamp();
         let parallel_note = if adjusted {
             let par = settings.parallel_cpu;
+            let mut changes = Vec::new();
+            if par_before.processes != par.processes {
+                changes.push(format!("P {}→{}", par_before.processes, par.processes));
+            }
+            if par_before.workers_per_process != par.workers_per_process {
+                changes.push(format!(
+                    "W {}→{}",
+                    par_before.workers_per_process, par.workers_per_process
+                ));
+            }
+            if par_before.max_concurrent_chunks != par.max_concurrent_chunks {
+                changes.push(format!(
+                    "C {}→{}",
+                    par_before.max_concurrent_chunks, par.max_concurrent_chunks
+                ));
+            }
+            if par_before.ort_threads != par.ort_threads {
+                changes.push(format!("T {}→{}", par_before.ort_threads, par.ort_threads));
+            }
             format!(
-                "; конфигурация параллельной обработки уменьшена под это устройство \
-                 ({} лог. ядер): P={} W={} C={}",
+                "параллельная конфигурация изменена под это устройство ({} лог. ядер): {}",
                 crate::hwlimits::HardwareCapabilities::detect().logical_cpus,
-                par.processes,
-                par.workers_per_process,
-                par.max_concurrent_chunks
+                changes.join(", ")
             )
         } else {
             String::new()
         };
         if !parallel_note.is_empty() {
-            note = format!("{note}{parallel_note}");
+            note = format!("{note}; {parallel_note}");
         }
+        // R6: заметка видна не только по наведению на бейдж, но и в журнале.
+        let log = if parallel_note.is_empty() {
+            String::new()
+        } else {
+            format!("{parallel_note}\n")
+        };
         // G5.2 (визуальный контроль): ни один кадр ещё не нарисован — если
         // пометить тему «применённой» здесь, update() никогда не вызовет
         // set_visuals и приложение стартует со светлым дефолтом eframe даже
@@ -407,7 +431,7 @@ impl ShtormApp {
         let settings_snapshot = snapshot;
         Self {
             settings,
-            log: String::new(),
+            log,
             // G6.4: статус загрузки конфига — отдельно от рабочего статуса
             // (верхняя панель показывает его постоянно, нижняя — ход задания).
             status: "готов".into(),
@@ -1792,9 +1816,13 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                     &processes.to_string(),
                     |ui| {
                         for p in 1..=ranges.max_processes {
+                            // R15: .changed(), не .clicked() — повторный клик
+                            // по уже выбранному значению не переводит
+                            // профиль в «Свой» (egui: clicked=true и для
+                            // текущего значения, changed — только при смене).
                             left_changed |= ui
                                 .selectable_value(&mut processes, p, p.to_string())
-                                .clicked();
+                                .changed();
                         }
                     },
                 )
@@ -1811,7 +1839,7 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                     |ui| {
                         for w in 1..=ranges.max_workers {
                             left_changed |=
-                                ui.selectable_value(&mut wpp, w, w.to_string()).clicked();
+                                ui.selectable_value(&mut wpp, w, w.to_string()).changed();
                         }
                     },
                 )
@@ -1830,7 +1858,7 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                     |ui| {
                         for f in 1..=ranges.max_chunks {
                             right_changed |=
-                                ui.selectable_value(&mut files, f, f.to_string()).clicked();
+                                ui.selectable_value(&mut files, f, f.to_string()).changed();
                         }
                     },
                 )
@@ -1851,7 +1879,7 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                         for t in 1..=crate::hwlimits::ORT_THREADS_MAX {
                             right_changed |= ui
                                 .selectable_value(&mut threads_t, t, t.to_string())
-                                .clicked();
+                                .changed();
                         }
                     },
                 )
@@ -3249,6 +3277,94 @@ mod tests {
         );
     }
 
+    /// G6.8-FIX R6/R13: загрузка конфига с более мощной машины зажимает
+    /// ТОЛЬКО параллельную секцию; непараллельные поля не переписываются
+    /// самовольно. Заметка называет точный diff (включая T) и попадает в
+    /// журнал, а не только в tooltip.
+    #[test]
+    fn load_clamps_only_parallel_section_and_reports_exact_diff() {
+        let conf = close_sandbox("loadclamp");
+        let raw = serde_json::json!({
+            "temperature": 3.0,
+            "threads": 32,
+            "parallel_cpu": {
+                "profile": "Productive",
+                "processes": 18,
+                "workers_per_process": 8,
+                "max_concurrent_chunks": 144,
+                "ort_threads": 32
+            }
+        });
+        std::fs::write(&conf, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let app = ShtormApp::with_conf_path(conf.clone());
+        // непараллельные значения сохранены как прочитаны (кламп — при старте)
+        assert_eq!(app.settings.temperature, 3.0, "temperature не переписана");
+        assert_eq!(app.settings.threads, 32, "threads не переписаны");
+        // параллельная секция зажата под N=8 (cfg(test) caps)
+        assert_eq!(app.settings.parallel_cpu.processes, 8);
+        assert_eq!(app.settings.parallel_cpu.workers_per_process, 1);
+        assert_eq!(app.settings.parallel_cpu.max_concurrent_chunks, 8);
+        assert_eq!(app.settings.parallel_cpu.ort_threads, 16);
+        // точный diff с T — и в заметке, и в журнале
+        for text in [&app.load_note, &app.log] {
+            assert!(text.contains("P 18→8"), "diff P: {text}");
+            assert!(text.contains("W 8→1"), "diff W: {text}");
+            assert!(text.contains("C 144→8"), "diff C: {text}");
+            assert!(text.contains("T 32→16"), "diff T: {text}");
+        }
+    }
+
+    /// G6.8-FIX R15 (headless): egui `selectable_value` возвращает
+    /// `clicked()==true` и при повторном клике по УЖЕ ВЫБРАННОМУ значению;
+    /// `changed()` — только при фактической смене. Прежний обработчик
+    /// ориентировался на `.clicked()` и переводил профиль в «Свой» без
+    /// изменения параметров; production использует `.changed()`.
+    #[test]
+    fn clicking_selected_value_is_not_a_change() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut value = 1u32;
+        let mut rect: Option<egui::Rect> = None;
+        let mut saw_clicked = false;
+        let mut saw_changed = false;
+        for frame in 0..3 {
+            let mut raw = egui::RawInput::default();
+            if frame == 1 {
+                let pos = rect.expect("rect значения").center();
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // то же значение, что уже выбрано — «повторный клик»
+                    let resp = ui.selectable_value(&mut value, 1, "1");
+                    rect = Some(resp.rect);
+                    if frame == 1 {
+                        saw_clicked = resp.clicked();
+                        saw_changed = resp.changed();
+                    }
+                });
+            });
+        }
+        assert_eq!(value, 1, "значение не изменилось");
+        assert!(saw_clicked, "клик по выбранному значению зарегистрирован");
+        assert!(
+            !saw_changed,
+            "но это НЕ изменение — профиль не должен становиться «Свой»"
+        );
+    }
+
     /// G7: кадр update_ui рендерится в обоих режимах чанкования без паники
     /// (переключатель + условный ползунок в «Параметрах генерации»).
     #[test]
@@ -3341,12 +3457,17 @@ mod tests {
             "зажато под устройство"
         );
         assert_eq!(ps.ort_threads, 16, "T в допустимом диапазоне не тронут");
+        // R13: нейтральная формулировка + точный diff (T в диапазоне не тронут)
         assert!(
-            app.load_note.contains("уменьшена под это устройство"),
+            app.load_note.contains("изменена под это устройство"),
             "диагностика переноса: {}",
             app.load_note
         );
-        assert!(app.load_note.contains("P=8 W=1 C=8"), "{}", app.load_note);
+        assert!(
+            app.load_note.contains("P 16→8") && app.load_note.contains("W 16→1"),
+            "точный diff: {}",
+            app.load_note
+        );
     }
 
     /// G7: переключение режима и правка «Максимум символов» переживают

@@ -202,6 +202,11 @@ pub struct GuiSettings {
     /// Неизвестные ключи (сохраняются при save/load без потерь).
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
+    /// R14: неизвестные ключи ВНУТРИ `parallel_cpu` — сохраняются при
+    /// load/save так же, как top-level `extra` (в сам файл подмешиваются
+    /// при сохранении; в JSON как отдельное поле не попадают).
+    #[serde(skip)]
+    pub parallel_extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Выбор модели в GUI (G6.3: один список — вариант сразу определяет и
@@ -566,6 +571,7 @@ impl Default for GuiSettings {
             pauses_open: true,
             out_open: true,
             extra: BTreeMap::new(),
+            parallel_extra: BTreeMap::new(),
         }
     }
 }
@@ -726,9 +732,33 @@ pub fn load_settings(path: &Path) -> Result<GuiSettings> {
     let mut v: serde_json::Value =
         serde_json::from_str(&raw).with_context(|| format!("разобрать {}", path.display()))?;
     migrate_legacy_parallel_keys(&mut v);
-    let s: GuiSettings =
+    // R14: неизвестные ключи внутри parallel_cpu — round-trip наравне с
+    // top-level extra (раньше терялись при сохранении).
+    let parallel_extra = unknown_parallel_keys(&v);
+    let mut s: GuiSettings =
         serde_json::from_value(v).with_context(|| format!("разобрать {}", path.display()))?;
+    s.parallel_extra = parallel_extra;
     Ok(s)
+}
+
+/// Известные поля `parallel_cpu` (всё остальное — неизвестные ключи).
+const PARALLEL_SETTINGS_KEYS: [&str; 5] = [
+    "profile",
+    "processes",
+    "workers_per_process",
+    "max_concurrent_chunks",
+    "ort_threads",
+];
+
+/// R14: собрать неизвестные ключи объекта `parallel_cpu` (round-trip).
+fn unknown_parallel_keys(v: &serde_json::Value) -> BTreeMap<String, serde_json::Value> {
+    let Some(obj) = v.get("parallel_cpu").and_then(|p| p.as_object()) else {
+        return BTreeMap::new();
+    };
+    obj.iter()
+        .filter(|(k, _)| !PARALLEL_SETTINGS_KEYS.contains(&k.as_str()))
+        .map(|(k, val)| (k.clone(), val.clone()))
+        .collect()
 }
 
 /// G6.7: перенос устаревшего ключа `max_concurrent_files` (G6.6, семантика
@@ -771,7 +801,20 @@ pub fn write_exclusive(path: &Path, bytes: &[u8]) -> Result<()> {
 /// сериализации/записи прежний валидный файл остаётся нетронутым.
 /// Замена разрешена ТОЛЬКО для собственного конфига GUI — см. AGENTS.md.
 pub fn save_settings(settings: &GuiSettings, path: &Path) -> Result<()> {
-    let json = serde_json::to_string_pretty(settings).context("сериализация настроек")?;
+    let mut value = serde_json::to_value(settings).context("сериализация настроек")?;
+    // R14: вернуть неизвестные ключи внутрь parallel_cpu (поле
+    // `parallel_extra` помечено #[serde(skip)] и в JSON само не попадает).
+    if !settings.parallel_extra.is_empty() {
+        if let Some(par) = value
+            .get_mut("parallel_cpu")
+            .and_then(|p| p.as_object_mut())
+        {
+            for (k, val) in &settings.parallel_extra {
+                par.insert(k.clone(), val.clone());
+            }
+        }
+    }
+    let json = serde_json::to_string_pretty(&value).context("сериализация настроек")?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1251,6 +1294,48 @@ mod tests {
         assert!(s.clamped());
         let mut s = GuiSettings::default();
         assert!(!s.clamped(), "дефолт уже допустим");
+    }
+
+    /// R14: неизвестные ключи ВНУТРИ parallel_cpu переживают load+save
+    /// (как top-level extra); служебное поле parallel_extra в JSON не
+    /// попадает.
+    #[test]
+    fn nested_unknown_parallel_keys_round_trip() {
+        let d = tmpdir("par_extra");
+        let src = d.join("in.json");
+        let raw = serde_json::json!({
+            "parallel_cpu": {
+                "profile": "Custom",
+                "processes": 1,
+                "workers_per_process": 1,
+                "max_concurrent_chunks": 1,
+                "ort_threads": 2,
+                "future_field": {"x": 1},
+                "another": "keep"
+            },
+            "temperature": 0.5
+        });
+        std::fs::write(&src, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let s = load_settings(&src).unwrap();
+        assert_eq!(s.parallel_extra.len(), 2, "{:?}", s.parallel_extra);
+        assert_eq!(
+            s.parallel_extra.get("future_field"),
+            Some(&serde_json::json!({"x": 1}))
+        );
+        let out = d.join("out.json");
+        save_settings(&s, &out).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(
+            v["parallel_cpu"]["future_field"],
+            serde_json::json!({"x": 1})
+        );
+        assert_eq!(v["parallel_cpu"]["another"], "keep");
+        assert!(
+            v.get("parallel_extra").is_none(),
+            "служебное поле не сериализуется: {v}"
+        );
+        let s2 = load_settings(&out).unwrap();
+        assert_eq!(s2.parallel_extra, s.parallel_extra);
     }
 
     /// G6.8: пресеты (канонические формулы G6.6/G6.7 при 8 логических CPU
