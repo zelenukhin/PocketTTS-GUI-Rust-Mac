@@ -121,19 +121,29 @@ impl ChildProc {
 /// reap'ается (kill только СВОЕГО `Child`, чужие PID не адресуются).
 impl Drop for ChildProc {
     fn drop(&mut self) {
+        // Страховка на ошибках/панике: kill + ОГРАНИЧЕННОЕ ожидание, чтобы
+        // Drop не завис навсегда (unkillable/D-state). После таймаута Child
+        // отпускается без reap — это остаточная граница, задокументированная
+        // в shutdown_all; в нормальном пути процесс уже дождан.
         match self.child.try_wait() {
             Ok(Some(_)) => {}
-            Ok(None) => {
+            _ => {
                 let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
-            Err(_) => {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    match self.child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    }
+                }
             }
         }
         if let Some(h) = self.fwd.take() {
-            let _ = h.join();
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                drop(h); // не блокируем drop бесконечно
+            }
         }
     }
 }
@@ -522,12 +532,16 @@ fn shutdown_all(
         let _ = p.send(&Cmd::Shutdown);
     }
     let deadline = Instant::now() + crate::hybrid::CHILD_EXIT_TIMEOUT;
+    // finished[ci] — процесс ПОДТВЕРЖДЁННО дождан (try_wait/wait вернули
+    // статус). Ошибка kill/wait НЕ считается завершением (B-recheck).
+    let mut finished = vec![false; procs.len()];
     loop {
         let mut pending = false;
         for (ci, p) in procs.iter_mut().enumerate() {
             let Some(p) = p else { continue };
             match p.child.try_wait() {
                 Ok(Some(_)) => {
+                    finished[ci] = true;
                     child_alive[ci] = false;
                 }
                 Ok(None) => {
@@ -536,17 +550,48 @@ fn shutdown_all(
                             "ВНИМАНИЕ: дочерний процесс {ci} не завершился — завершается \
                              принудительно"
                         )));
-                        let _ = p.child.kill();
-                        let _ = p.child.wait();
-                        child_alive[ci] = false;
+                        if let Err(e) = p.child.kill() {
+                            (d.emit)(JobEvent::Log(format!(
+                                "ВНИМАНИЕ: процесс {ci}: kill не удался: {e} — завершение \
+                                 не подтверждено"
+                            )));
+                        }
+                        match p.child.wait() {
+                            Ok(_) => {
+                                finished[ci] = true;
+                                child_alive[ci] = false;
+                            }
+                            Err(e) => {
+                                (d.emit)(JobEvent::Log(format!(
+                                    "ВНИМАНИЕ: процесс {ci} не дождан после kill: {e} — \
+                                     остаётся вне гарантии «осиротевших нет»"
+                                )));
+                            }
+                        }
                     } else {
                         pending = true;
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    // Не наш child/состояние неизвестно: kill+wait могут быть
+                    // бессмысленны, но пробуем; без подтверждения не считаем
+                    // процесс завершённым.
+                    (d.emit)(JobEvent::Log(format!(
+                        "ВНИМАНИЕ: процесс {ci}: try_wait: {e} — состояние неизвестно"
+                    )));
                     let _ = p.child.kill();
-                    let _ = p.child.wait();
-                    child_alive[ci] = false;
+                    match p.child.wait() {
+                        Ok(_) => {
+                            finished[ci] = true;
+                            child_alive[ci] = false;
+                        }
+                        Err(e2) => {
+                            (d.emit)(JobEvent::Log(format!(
+                                "ВНИМАНИЕ: процесс {ci} не дождан: {e2} — остаётся вне \
+                                 гарантии «осиротевших нет»"
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -555,21 +600,25 @@ fn shutdown_all(
         }
         std::thread::sleep(POLL);
     }
-    // Reader-потоки завершаются по EOF после смерти процесса; join не
-    // оставляет «висящих» потоков. Процесс уже подтверждённо завершён.
-    for p in procs.iter_mut().flatten() {
+    // Reader-потоки завершаются по EOF после смерти процесса. Join — только
+    // для ПОДТВЕРЖДЁННО завершённых процессов; иначе поток отсоединяется
+    // (bounded: не блокируем задание вечно). Остаточная граница: процесс,
+    // который не удалось дождаться (D-state/аномалия прав), и его reader
+    // выходят за гарантию; это явно логируется выше.
+    for (ci, p) in procs.iter_mut().enumerate() {
+        let Some(p) = p else { continue };
         if let Some(h) = p.fwd.take() {
-            let _ = h.join();
+            if finished[ci] {
+                let _ = h.join();
+            } else {
+                (d.emit)(JobEvent::Log(format!(
+                    "ВНИМАНИЕ: процесс {ci}: reader-поток отсоединён (завершение не подтверждено)"
+                )));
+                drop(h);
+            }
         }
     }
-    // Reap-факт: try_wait после wait() отдаёт закэшированный статус.
-    let mut reaped = 0usize;
-    for p in procs.iter_mut().flatten() {
-        if matches!(p.child.try_wait(), Ok(Some(_))) {
-            reaped += 1;
-        }
-    }
-    reaped
+    finished.iter().filter(|f| **f).count()
 }
 
 /// Готовый чанк в буфере диспетчера.
