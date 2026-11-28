@@ -10,16 +10,29 @@
 опциональный эксперимент через env.
 
 **Где.** `/Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac`, ветка `master`,
-HEAD `b2558e6` (2026-11-15) + незакоммиченные изменения этапа «.app
-bundle» (см. ниже; коммит — по отдельному разрешению пользователя).
+HEAD `8b7d6dd` + незакоммиченные изменения этапа **G6.8 «динамические
+аппаратные ограничения P/W/C/T»** (коммиты — в конце этапа; см. ниже).
 Untracked-артефакты (в Git не добавлять): `.zcode/`, `logs/`,
-`out/repeat_*_log.txt`, `research/apple_acceleration/logs/`, `dist/`,
-`deps/ffmpeg-prebuilt|ffmpeg-build|AppIcon.*`.
+`out/parallel_bench/`, `out/repeat_*_log.txt`, `out/smoke_g68_*.wav`,
+`research/apple_acceleration/logs/`, `dist/`, `deps/ffmpeg-prebuilt|ffmpeg-build|AppIcon.*`.
 
-**Состояние (2026-11-15, после этапа автономного .app + DMG).** `cargo fmt`
-чист; `cargo clippy --all-targets` — 0 предупреждений; `cargo test` —
-**317 прошли / 0 упали** (+8 bundle-тестов). CLI smoke: два прогона —
-SHA256 совпали (`49a8ad38…`) — семантика синтеза не изменилась.
+**Состояние (2026-11-28, после этапа G6.8).** `cargo fmt` чист;
+`cargo clippy --all-targets` — 0 предупреждений; `cargo test` —
+**340 прошли / 0 упали** (18 ignored — тяжёлые real/fake-батареи;
+было 317). **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
+допустимые диапазоны определяются реальными характеристиками компьютера
+(P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..16; N — логические ядра ОС);
+на macOS работает оценка доступной RAM (host_statistics64) и жёсткий
+RAM-допуск перед запуском (ровно planned_pockets × 1100/700 МиБ + резерв
+1500 МиБ ≤ доступной; отказ — с числами, настройки не подменяются).
+Реальная матрица M1 (Fast FP32, production execute_batch): выполнены
+P1W2C2T4 (RTF 0.27–0.29), P3W1C3T2 (0.28–0.30), P4W1C4T2 (0.31),
+P2W1C2T2 (0.30–0.31) — включая реальный мультипроцесс; 8-Pocket FP32
+(10.1 ГБ с резервом) на загруженной 16-ГБ машине корректно ОТКАЗАНЫ
+(доступно 5–6.5 ГБ) — полный отчёт `docs/PARALLEL_LIMITS.md`.
+CLI smoke: SHA256 `49a8ad38…` совпал с прежним эталоном (семантика
+синтеза не изменилась).
+
 **Готов автономный `dist/PocketTTS-GUI-Rust.app`** (1.1 ГБ) и **основной
 формат распространения — `dist/PocketTTS-GUI-Rust-macOS-arm64.dmg`**
 (873 МБ, UDZO read-only, SHA256 `8116b8d8…`; фон со стрелкой + симлинк
@@ -42,7 +55,7 @@ fast/slow, WAV/MP3/Opus, P>1 с реальными дочерними, отме�
 ```bash
 cd /Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac
 git log --oneline -3 && git status --short
-cargo test                      # в сводке ожидается «317 passed; 0 failed»
+cargo test                      # в сводке ожидается «340 passed; 0 failed»
                                 # (суммарно по всем целям)
 printf 'Съешь же ещё этих мягких французских булок, да выпей чаю. Синтез речи работает.' > /tmp/pockettts_smoke.txt
 export ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib"
@@ -53,6 +66,10 @@ V="/Volumes/T7/Temp/models/Microsoft Brian.wav"
   --text-file /tmp/pockettts_smoke.txt --out out/smoke_b.wav --threads 4
 shasum -a 256 out/smoke_a.wav out/smoke_b.wav
 # RTF ≈ 0.33–0.35; SHA256 двух прогонов обязаны совпасть (детерминизм, seed 42)
+# реальная матрица P/W/C/T на железе (одна конфигурация за раз):
+ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib" \
+SHTORM_TEST_VOICE="$V" cargo test -p pockettts-gui-rust --release \
+  --lib real_g68_m1_matrix -- --ignored --nocapture --test-threads=1
 # bundle-диагностика (без ORT_DYLIB_PATH/PATH):
 env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rust --portable-check
 ```
@@ -64,13 +81,13 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
 
 ---
 
-## Снимок на 2026-11-15 (HEAD b2558e6, ветка master)
+## Снимок на 2026-11-28 (ветка master; этап G6.8)
 
 - **Платформа/окружение.** macOS 13.7.8 (22.6.0, darwin arm64), MacBook Air
-  M1; Rust stable; ORT dylib 1.23.2 arm64 в `deps/onnxruntime/`
-  (`ORT_DYLIB_PATH` или автопоиск). GUI: `target/release/PocketTTS-GUI-Rust`
-  (без .exe); CLI: `target/release/synthesize` (`--device cpu` — единственное
-  устройство).
+  M1 (8 лог. ядер, 16 ГБ); Rust stable; ORT dylib 1.23.2 arm64 в
+  `deps/onnxruntime/` (`ORT_DYLIB_PATH` или автопоиск). GUI:
+  `target/release/PocketTTS-GUI-Rust` (без .exe); CLI:
+  `target/release/synthesize` (`--device cpu` — единственное устройство).
 - **Модели/голос.** `models/ru-v2-fast|slow` от корня (FP32 + INT8-графы,
   INT8 — явный выбор в GUI); исходники моделей —
   `/Volumes/T7/Temp/models/Shtorm_PocketTTS_RU_v2` (READ-ONLY); тестовый
@@ -79,12 +96,15 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
   audio-processing / app-core / gui), детали — AGENTS.md. IPC на macOS —
   AF_UNIX доменные сокеты; мультипроцессный чанк-конвейер P>1 (chunkpipe)
   работает на CPU, PCM по IPC, полный журнал чанков у диспетчера.
+  **G6.8:** параллелизм P/W/C/T ограничен реальными характеристиками
+  (N ядер, доступная RAM) через `gui/hwlimits.rs` — единая модель для GUI
+  и конвейера (docs/PARALLEL_LIMITS.md).
 - **Режимы точности.** FP32 (по умолчанию, побитовая стабильность) и INT8
   (динамическая квантизация main/flow/decoder; encoder/text всегда FP32;
   молчаливых переключений нет). FP16/BF16/TF32 в приложении запрещены.
 - **Детерминизм.** seed 42 + индекс чанка; повторный прогон того же входа —
-  побитово тот же WAV (проверено на CLI многократно, последний раз при
-  удалении CUDA).
+  побитово тот же WAV (проверено на CLI многократно; smoke G6.8 —
+  SHA256 `49a8ad38…`, совпал с прежним эталоном).
 
 ## macOS-этапы (завершены; git log e2b5f02..HEAD)
 
@@ -133,7 +153,24 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
    основной формат распространения — DMG `tools/build-dmg.sh`
    (UDZO/фон/симлинк Applications/verify+контрольное монтирование/SHA256;
    ZIP переведён в легаси `SHTORM_MAKE_ZIP=1`).
-   Полная приёмка — docs/MACOS_APP_BUNDLE.md §7.
+   Полная приёмка — docs/MACOS_APP_BUNDLE.md §7. Закоммичено: 40258d5,
+   165e479, d16251e, fff9c83, 8b7d6dd.
+10. **G6.8 (2026-11-28) — динамические аппаратные ограничения P/W/C/T.**
+    Сняты фиксированные потолки `parallel_limits() == (2,2)`, P×W ≤ 4,
+    W ≤ 8 в дочернем Init; новый `gui/hwlimits.rs` — единая модель
+    (P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..=16; N = available_parallelism;
+    macOS RAM: sysctl hw.memsize + host_statistics64/HOST_VM_INFO64,
+    страницы free+inactive+purgeable; оценки 1100/700 МиБ + резерв
+    1500 МиБ; `ram_admission` — жёсткий допуск запуска с повторной
+    проверкой перед стартом и диагностикой без подмены настроек; пресеты
+    без изменения формул, несогласованность W=4→W=2 устранена;
+    диагностика `SHTORM_GUI_RAM_ASSUME_MB`/`_MEASURE`). GUI: динамические
+    ComboBox, бюджет C×T/N, RAM-предупреждение, диагностика переноса
+    конфигов с более мощной машины. Тесты: юнит-матрица CPU/RAM ×
+    FP32/INT8, E2E fake P3W1/P4W1/P4W2/P8W1 + 10/18 процессов + гибель
+    процесса + пул 8 воркеров, реальная матрица M1 (Fast FP32, включая
+    мультипроцесс; 8-Pocket FP32 на загруженной 16-ГБ машине корректно
+    отказаны). Полный отчёт — `docs/PARALLEL_LIMITS.md`.
 
 ## Исследование CoreML/MLX (B1–B5) — завершено 2026-11-15
 
@@ -169,7 +206,9 @@ venv-окружения `research/apple_acceleration/venv-*` — вне Git). К
 
 GUI (тёмная тема, адаптивные колонки, свёртки): одиночный файл и пакетный
 режим (последовательно файлы, параллельно чанки: пул P=1 или мультипроцесс
-P>1 через IPC); чанкование Standard (токены) / TeraTTS Android (символы);
+P>1 через IPC); параллелизм P/W/C/T в пределах реальных характеристик
+машины (G6.8 — N ядер + RAM-допуск, см. docs/PARALLEL_LIMITS.md);
+чанкование Standard (токены) / TeraTTS Android (символы);
 char_rules из runtime.json; EOS/анти-повторы (с двумя попытками,
 заметки в журнале чанков)/яркость +8 дБ/денойз DPDFNet; потоковая запись
 WAV/MP3/Opus (уникальный .partial, атомарная публикация, явный флаг
@@ -191,12 +230,21 @@ round-trip неизвестных ключей); CLI `synthesize` с парит�
   для сравнения производительности не использовать.
 - Слушательская (вручную) оценка INT8 и WAV-примеров MLX/CoreML не
   проводилась — только объективные метрики/численная валидация.
+- **G6.8:** параллелизм ограничен железом (P ≤ N, W ≤ N/P, C ≤ P×W,
+  T ≤ 16) и доступной RAM (planned_pockets × 1100/700 МиБ + резерв
+  1500 МиБ); оценка RAM — не гарантия против OOM; 8 Pocket FP32 (10.1 ГБ
+  с резервом) на загруженной 16-ГБ M1 не помещаются — корректный отказ
+  с предложением INT8/меньше Pocket (подробности — docs/PARALLEL_LIMITS.md).
+- Исторический macOS-квирк (вне G6.8): `create_dir_all_no_reparse` не
+  умеет создавать НОВЫЕ каталоги под `/var` (симлинк `/private/var`),
+  `ensure_no_reparse_components` уже имеет canonicalize-обход; GUI-пути
+  не затронуты (кандидат на отдельный фикс).
 
 ## Сборка / запуск / проверки (macOS, zsh)
 
 ```bash
 cargo build --release          # GUI: target/release/PocketTTS-GUI-Rust
-cargo test                     # 309 тестов, все зелёные
+cargo test                     # 340 тестов, все зелёные
 cargo clippy --all-targets     # 0 предупреждений — норма проекта
 export ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib"
 printf 'Съешь же ещё этих мягких французских булок, да выпей чаю. Синтез речи работает.' > /tmp/pockettts_smoke.txt
@@ -226,7 +274,8 @@ printf 'Съешь же ещё этих мягких французских бу
    g62, build-portable, bench-cuda-**p2b3** — этот один CUDA-скрипт
    пропущен при зачистке 198ac30) — мёртвые на macOS; удалить можно только
    по отдельному заданию.
-3. **Untracked-артефакты** `logs/`, `out/repeat_*_log.txt`,
+3. **Untracked-артефакты** `logs/`, `out/parallel_bench/`,
+   `out/repeat_*_log.txt`, `out/smoke_g68_*.wav`,
    `research/apple_acceleration/logs/` — журналы экспериментов; в Git не
    добавлять (правило: логи не коммитить), при желании можно перенести в
    личный архив. Тестовые КОПИИ .app после приёмки (удалить вручную, если
@@ -251,9 +300,12 @@ printf 'Съешь же ещё этих мягких французских бу
 
 Кандидаты (по убыванию готовности к обсуждению):
 
-- ручная проверка диалогов из п.1 + первый запуск .app пользователем
-  (Control-click → Open на распределительном ZIP);
-- коммит этапа .app bundle (изменения не закоммичены — по разрешению);
+- настройка производительных автоматических профилей под конкретные
+  поколения Apple Silicon (отдельный исследовательский этап — см.
+  docs/PARALLEL_LIMITS.md §11);
+- реальный многопроцессный INT8-прогон на 16 ГБ при свободной машине
+  (8 Pocket INT8 = 7.1 ГБ с резервом — в G6.8 не влезало из-за нагрузки);
+- ручная проверка диалогов из п.1 + первый запуск .app пользователем;
 - диагностика п.1 (если повторится завершение GUI);
 - зачистка остаточных Windows-скриптов tools/ (п.2);
 - перенос G7.11 (модели-config) при необходимости;
@@ -264,8 +316,10 @@ printf 'Съешь же ещё этих мягких французских бу
 
 ## Подробные документы
 
-- `AGENTS.md` — постоянные правила и архитектура (актуализирован 2026-11-15).
-- `docs/MACOS.md` — сборка/запуск на Apple Silicon;
+- `AGENTS.md` — постоянные правила и архитектура (актуализирован 2026-11-28).
+- `docs/MACOS.md` — сборка/запуск на Apple Silicon (в т.ч. G6.8 —
+  параллелизм и RAM-допуск); `docs/PARALLEL_LIMITS.md` — полный отчёт
+  G6.8 (формулы, RAM-механизм, тесты, реальная матрица M1);
   `docs/MACOS_APP_BUNDLE.md` — автономный .app; `INSTALL_MACOS.md` —
   инструкция первого запуска (English).
 - `research/apple_acceleration/RESULTS.md` — исследование CoreML/MLX (B1–B5),

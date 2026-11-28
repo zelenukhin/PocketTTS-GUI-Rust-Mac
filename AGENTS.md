@@ -99,7 +99,16 @@ macOS-кода удалена (198ac30). Оперативное состояни
   (GuiSettings, round-trip
   unknown keys, атомарная запись tmp create_new + MoveFileExW; G5 — без
   импорта Python-настроек, EOS по умолчанию `Fixed(-4.0)`, флаг
-  `overwrite_existing`), `app.rs` (форма, валидация, прогресс/Стоп/статусы,
+  `overwrite_existing`; G6.8 — ParallelSettings клампятся по реальным
+  характеристикам через `hwlimits`, пресеты `preset_*_for(caps)`),
+  `hwlimits.rs` (G6.8: ЕДИНАЯ модель аппаратных ограничений P/W/C/T —
+  `HardwareCapabilities::detect` (N = available_parallelism; macOS RAM:
+  sysctl hw.memsize + host_statistics64/HOST_VM_INFO64, страницы
+  free+inactive+purgeable; Windows — GlobalMemoryStatusEx), чистые
+  клампы/инварианты P ≤ N, W ≤ floor(N/P), C ≤ P×W, T ≤ 16, оценки RAM
+  1100/700 МиБ на Pocket + резерв 1500 МиБ, `ram_admission` (жёсткий допуск
+  запуска), диагностика SHTORM_GUI_RAM_ASSUME_MB/MEASURE;
+  docs/PARALLEL_LIMITS.md), `app.rs` (форма, валидация, прогресс/Стоп/статусы,
   G6.4 — верхняя панель + центральная прокручиваемая форма в жёстком
   слоте content_w (≤1160) + закреплённые кнопки/статус/прогресс и журнал
   с собственной прокруткой и регулируемой высотой; 2 колонки при ширине
@@ -121,6 +130,10 @@ macOS-кода удалена (198ac30). Оперативное состояни
   G6.7: execute_batch — файлы каталога СТРОГО последовательно, чанки
   текущего файла параллельно на постоянном пуле (P=1 → InProcessChunkPool
   min(W,C) Pocket; P>1 → chunkpipe); topology/префлайты в decide_topology;
+  G6.8: `hardware_ram_preflight` — жёсткий RAM-допуск (planned_pockets ×
+  1100/700 МиБ + резерв 1500 ≤ доступной) перед запуском одиночного/пакетного
+  синтеза, отказ с числами и без подмены настроек; реальная матрица M1 —
+  ignored-тест real_g68_m1_matrix;
   диагностика G6.6 — SHTORM_GUI_G66_FILE_POOL=1 / SHTORM_GUI_BATCH_POOL=0;
   G5.1: `ensure_output_path_safe` ДО создания каталогов,
   `create_dir_all_no_reparse`, повторная валидация, семантика
@@ -184,7 +197,9 @@ macOS-кода удалена (198ac30). Оперативное состояни
   запуска (Gatekeeper, English) — `INSTALL_MACOS.md`.
 - `docs/` — актуально для macOS: MACOS.md (сборка/запуск на Apple
   Silicon), MACOS_APP_BUNDLE.md (автономный .app: компоненты, подпись,
-  приёмка), G6_7_UNIFIED_CHUNK_POOL.md, G7_SPEC_CORRECTIONS.md (режим
+  приёмка), PARALLEL_LIMITS.md (G6.8: динамические аппаратные ограничения
+  P/W/C/T — формулы, RAM-механизм, тесты, реальная матрица M1),
+  G6_7_UNIFIED_CHUNK_POOL.md, G7_SPEC_CORRECTIONS.md (режим
   TeraTTS Android), SAFETY_AUDIT, ARCHITECTURE, BENCHMARKS; в корне —
   INSTALL_MACOS.md (инструкция первого запуска .app, English). Остальные
   (CUDA_*, G6_*, PORTABLE_BUILD, …) — исторические Windows-этапы;
