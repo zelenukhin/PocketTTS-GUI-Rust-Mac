@@ -4462,6 +4462,21 @@ mod tests {
         let text = std::fs::read_to_string(&corpus_path)
             .unwrap_or_else(|e| panic!("корпус {}: {e}", corpus_path.display()));
         assert!(!text.trim().is_empty(), "пустой корпус");
+        // План чанков корпуса (без моделей/ORT) — фиксируем объём работы.
+        let plan_settings = GuiSettings {
+            model,
+            max_tokens: 40,
+            ..Default::default()
+        };
+        let plan_opts =
+            crate::job::pipeline_options(&plan_settings, onnx_base.join(model_sub), None);
+        let plan =
+            app_core::pipeline::build_file_tasks(&text, &plan_opts).expect("план чанков корпуса");
+        eprintln!(
+            "[{group}] корпус: {} чанков по плану ({} байт текста)",
+            plan.tasks.len(),
+            text.len()
+        );
         let configs = std::env::var("SHTORM_G69_CONFIGS")
             .ok()
             .map(|raw| g69_parse_configs(&raw))
