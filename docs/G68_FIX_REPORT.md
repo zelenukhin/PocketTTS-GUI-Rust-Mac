@@ -189,9 +189,10 @@ R20/R21 сценарии, R24 опасный killer). Новые тесты в G
 | `cargo test --workspace --release` | **355 passed / 0 failed / 21 ignored** |
 | `cargo build --release` | успешно |
 
-Ignored — 19 прежних тяжёлых real/fake-батарей + 2 review-теста (R1
-переведён в GREEN, но остаётся ignored по времени/ресурсам). «355 passed»
-не выдаётся за доказательство ignored-тестов: реальные прогоны — §5.2–5.4.
+Ignored — 18 прежних тяжёлых real/fake-батарей + 2 review-теста (R1
+переведён в GREEN, но остаётся ignored по времени/ресурсам) + новый
+FP32-parity. «355 passed» не выдаётся за доказательство ignored-тестов:
+реальные прогоны — §5.2–5.4.
 
 ### 5.2 Реальный production-паритет (execute_batch, не CLI)
 
