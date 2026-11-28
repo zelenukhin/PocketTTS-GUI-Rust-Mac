@@ -4221,6 +4221,534 @@ mod tests {
         );
     }
 
+    // ================= G6.9: исследовательский harness =================
+
+    /// Снимок стенда для gate/TSV: (total_mb, available_mb, free_at_measurement,
+    /// pressure_level, swap_used_mb, swap_free_mb).
+    fn g69_stand_snapshot() -> (u64, u64, Option<u64>, i32, u64, u64) {
+        let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
+        let total = caps.total_ram_mb.unwrap_or(0);
+        let available = caps.available_ram_mb.unwrap_or(0);
+        let free = caps.free_at_measurement_mb;
+        let pressure = std::process::Command::new("sysctl")
+            .args(["-n", "kern.memorystatus_vm_pressure_level"])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+            })
+            .unwrap_or(-1);
+        let swap = std::process::Command::new("sysctl")
+            .args(["-n", "vm.swapusage"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let field_mb = |name: &str| -> u64 {
+            swap.split(name)
+                .nth(1)
+                .and_then(|r| r.split('M').next())
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .map(|v| v as u64)
+                .unwrap_or(0)
+        };
+        (
+            total,
+            available,
+            free,
+            pressure,
+            field_mb("used ="),
+            field_mb("free ="),
+        )
+    }
+
+    /// RSS дерева процессов (тест + его дочерние P>1) в МиБ. Это RSS, а не
+    /// физический footprint: shared pages суммируются — в отчёте оговорено.
+    fn g69_tree_rss_mb(root_pid: u32) -> u64 {
+        let out = match std::process::Command::new("ps")
+            .args(["-Ao", "pid=,ppid=,rss="])
+            .output()
+        {
+            Ok(o) => o,
+            Err(_) => return 0,
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut procs: Vec<(u32, u32, u64)> = Vec::new();
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(pid), Some(ppid), Some(rss)) = (it.next(), it.next(), it.next()) {
+                if let (Ok(pid), Ok(ppid), Ok(rss)) =
+                    (pid.parse(), ppid.parse(), rss.parse::<u64>())
+                {
+                    procs.push((pid, ppid, rss));
+                }
+            }
+        }
+        let mut wanted = std::collections::HashSet::new();
+        wanted.insert(root_pid);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (pid, ppid, _) in &procs {
+                if wanted.contains(ppid) && wanted.insert(*pid) {
+                    changed = true;
+                }
+            }
+        }
+        procs
+            .iter()
+            .filter(|(pid, _, _)| wanted.contains(pid))
+            .map(|(_, _, rss)| rss)
+            .sum::<u64>()
+            / 1024
+    }
+
+    /// Фоновый сэмплер пикового RSS дерева (200 мс).
+    struct G69RssSampler {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        peak: Arc<std::sync::atomic::AtomicU64>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl G69RssSampler {
+        fn start(root_pid: u32) -> Self {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (stop2, peak2) = (Arc::clone(&stop), Arc::clone(&peak));
+            let handle = std::thread::spawn(move || {
+                use std::sync::atomic::Ordering;
+                while !stop2.load(Ordering::SeqCst) {
+                    let rss = g69_tree_rss_mb(root_pid);
+                    peak2.fetch_max(rss, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            });
+            Self {
+                stop,
+                peak,
+                handle: Some(handle),
+            }
+        }
+
+        fn stop(mut self) -> u64 {
+            use std::sync::atomic::Ordering;
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            self.peak.load(Ordering::SeqCst)
+        }
+    }
+
+    fn g69_parse_configs(raw: &str) -> Vec<(u32, u32, u32, u32)> {
+        raw.split(';')
+            .filter_map(|item| {
+                let v: Vec<u32> = item
+                    .trim()
+                    .split(',')
+                    .filter_map(|x| x.trim().parse().ok())
+                    .collect();
+                (v.len() == 4).then_some((v[0], v[1], v[2], v[3]))
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn g69_append_row(path: &Path, row: &[String]) {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut f = match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[{path:?}] TSV не открыт: {e}");
+                return;
+            }
+        };
+        let _ = writeln!(f, "{}", row.join("\t"));
+    }
+
+    /// G6.9 Research: production-матрица P/W/C/T (execute_batch, НЕ
+    /// независимые CLI-копии). Один прогон за раз; RAM-допуск не
+    /// обходится (не влезающие кейсы — SKIP_RAM); результаты — TSV.
+    ///
+    /// Env:
+    /// - `SHTORM_G69_GROUP` = fast | fast_int8 | slow | slow_int8;
+    /// - `SHTORM_G69_CONFIGS` = "P,W,C,T;P,W,C,T;…" (иначе базовая матрица);
+    /// - `SHTORM_G69_REPEATS` (по умолчанию 1; финалисты — 3–5);
+    /// - `SHTORM_G69_CORPUS` (по умолчанию tests/g69/corpus_ru_long.txt);
+    /// - `SHTORM_G69_TSV` (по умолчанию out/g69/results.tsv);
+    /// - `SHTORM_G69_GATE_ONLY=1` — только снимок стенда/admission (без синтеза);
+    /// - `SHTORM_G69_WARMUP=1` — отдельный прогрев P1W1C1T4 (не в матрице).
+    ///
+    ///   ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
+    ///   SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
+    ///   SHTORM_G69_GROUP=fast_int8 \
+    ///   cargo test -p pockettts-gui-rust --release --lib real_g69_matrix \
+    ///     -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "G6.9 research: реальные прогоны матрицы; модели + ORT + достаточная RAM"]
+    fn real_g69_matrix() {
+        let _real = crate::hwlimits::with_real_measurement();
+        let root = find_project_root().expect("корень проекта (Cargo.toml + deps)");
+        let onnx_base = root.join("models");
+        let group = std::env::var("SHTORM_G69_GROUP").unwrap_or_else(|_| "fast".into());
+        let (model, model_sub, precision, precision_label) = match group.as_str() {
+            "fast" => (
+                ModelChoice::Fast,
+                "ru-v2-fast",
+                shtorm_engine::ModelPrecision::Fp32,
+                "fp32",
+            ),
+            "fast_int8" => (
+                ModelChoice::FastInt8,
+                "ru-v2-fast",
+                shtorm_engine::ModelPrecision::Int8,
+                "int8",
+            ),
+            "slow" => (
+                ModelChoice::Slow,
+                "ru-v2-slow",
+                shtorm_engine::ModelPrecision::Fp32,
+                "fp32",
+            ),
+            "slow_int8" => (
+                ModelChoice::SlowInt8,
+                "ru-v2-slow",
+                shtorm_engine::ModelPrecision::Int8,
+                "int8",
+            ),
+            other => panic!("SHTORM_G69_GROUP={other}: ожидается fast|fast_int8|slow|slow_int8"),
+        };
+        let graphs_ok = match precision {
+            shtorm_engine::ModelPrecision::Fp32 => onnx_base
+                .join(model_sub)
+                .join("flow_lm_main.onnx")
+                .is_file(),
+            shtorm_engine::ModelPrecision::Int8 => onnx_base
+                .join(model_sub)
+                .join("flow_lm_main_int8.onnx")
+                .is_file(),
+        };
+        if !graphs_ok {
+            eprintln!(
+                "[{group}] SKIP (не исполнялся): нет {precision_label} графов в {}",
+                onnx_base.join(model_sub).display()
+            );
+            return;
+        }
+        let voice = std::env::var("SHTORM_TEST_VOICE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(real_voice_path()));
+        if !voice.is_file() {
+            eprintln!("[{group}] SKIP: нет голоса {}", voice.display());
+            return;
+        }
+        let ort = root.join("deps/onnxruntime/lib/libonnxruntime.dylib");
+        if ort.is_file() && std::env::var_os("ORT_DYLIB_PATH").is_none() {
+            std::env::set_var("ORT_DYLIB_PATH", &ort);
+        }
+        let corpus_path = std::env::var("SHTORM_G69_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| root.join("tests/g69/corpus_ru_long.txt"));
+        let text = std::fs::read_to_string(&corpus_path)
+            .unwrap_or_else(|e| panic!("корпус {}: {e}", corpus_path.display()));
+        assert!(!text.trim().is_empty(), "пустой корпус");
+        let configs = std::env::var("SHTORM_G69_CONFIGS")
+            .ok()
+            .map(|raw| g69_parse_configs(&raw))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                Vec::from([
+                    (1u32, 1u32, 1u32, 1u32),
+                    (1, 1, 1, 2),
+                    (1, 1, 1, 3),
+                    (1, 1, 1, 4),
+                    (1, 2, 2, 1),
+                    (1, 2, 2, 2),
+                    (1, 2, 2, 3),
+                    (1, 2, 2, 4),
+                    (2, 1, 2, 1),
+                    (2, 1, 2, 2),
+                    (2, 1, 2, 4),
+                ])
+            });
+        let repeats: usize = std::env::var("SHTORM_G69_REPEATS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .max(1);
+        let gate_only = std::env::var("SHTORM_G69_GATE_ONLY").as_deref() == Ok("1");
+        let warmup = std::env::var("SHTORM_G69_WARMUP").as_deref() == Ok("1");
+        let out_root = root.join("out/g69");
+        std::fs::create_dir_all(&out_root).unwrap();
+        let tsv = std::env::var("SHTORM_G69_TSV")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| out_root.join("results.tsv"));
+        let gate_tsv = out_root.join(format!("gate_{group}.tsv"));
+        let (total, available, free, pressure, swap_used, swap_free) = g69_stand_snapshot();
+        eprintln!(
+            "[{group}] стенд: RAM {:.1} ГиБ | оценка доступной {:.2} ГиБ | \
+             free на момент замера {} | pressure {pressure} | swap used {swap_used} МиБ, \
+             free {swap_free} МиБ | корпус {} ({} байт)",
+            total as f64 / 1024.0,
+            available as f64 / 1024.0,
+            free.map(|f| format!("{f} МиБ"))
+                .unwrap_or_else(|| "n/a".into()),
+            corpus_path.display(),
+            text.len()
+        );
+        let caps0 = crate::hwlimits::HardwareCapabilities::detect_fresh();
+        if !gate_tsv.exists() || gate_tsv.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+            g69_append_row(
+                &gate_tsv,
+                &[
+                    "group".into(),
+                    "P".into(),
+                    "W".into(),
+                    "C".into(),
+                    "T".into(),
+                    "valid".into(),
+                    "fits".into(),
+                    "required_mb".into(),
+                    "available_mb".into(),
+                    "free_at_measurement_mb".into(),
+                    "pressure".into(),
+                    "swap_used_mb".into(),
+                    "swap_free_mb".into(),
+                ],
+            );
+        }
+        for (p, w, c, t) in &configs {
+            let cfg = crate::settings::ParallelSettings {
+                profile: crate::settings::ParallelProfile::Custom,
+                processes: *p,
+                workers_per_process: *w,
+                max_concurrent_chunks: *c,
+                ort_threads: *t,
+            };
+            let valid = crate::hwlimits::is_within_cpu_limits(&cfg, &caps0);
+            let adm = crate::hwlimits::ram_admission(&cfg, &caps0, precision);
+            eprintln!(
+                "[{group}] gate P={p} W={w} C={c} T={t}: valid={valid} fits={} | {}",
+                adm.fits,
+                adm.short_line()
+            );
+            let mut row: Vec<String> = vec![
+                group.clone(),
+                p.to_string(),
+                w.to_string(),
+                c.to_string(),
+                t.to_string(),
+                valid.to_string(),
+                adm.fits.to_string(),
+                adm.required_mb.to_string(),
+                adm.available_mb.to_string(),
+                adm.free_at_measurement_mb
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "n/a".into()),
+                pressure.to_string(),
+                swap_used.to_string(),
+                swap_free.to_string(),
+            ];
+            g69_append_row(&gate_tsv, &row);
+        }
+        if gate_only {
+            eprintln!("[{group}] GATE_ONLY: синтез не запускался");
+            return;
+        }
+
+        let run_one = |p: u32,
+                       w: u32,
+                       c: u32,
+                       t: u32,
+                       rep: usize,
+                       status_override: Option<&str>|
+         -> Vec<String> {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let d = out_root.join(format!("runs/{group}_p{p}w{w}c{c}t{t}_r{rep}_{nanos}"));
+            let src = d.join("src");
+            let out = d.join("out");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(src.join("f0.txt"), &text).unwrap();
+            let mut s = GuiSettings {
+                model,
+                onnx_base: onnx_base.display().to_string(),
+                voice_wav: voice.display().to_string(),
+                max_tokens: 40,
+                seed: 42,
+                threads: t,
+                out_dir: out.display().to_string(),
+                format: OutputFormatChoice::Wav,
+                ..Default::default()
+            };
+            let cfg = crate::settings::ParallelSettings {
+                profile: crate::settings::ParallelProfile::Custom,
+                processes: p,
+                workers_per_process: w,
+                max_concurrent_chunks: c,
+                ort_threads: t,
+            };
+            s.set_parallel_config(cfg);
+            s.clamped();
+            assert_eq!(s.parallel_cpu, cfg, "подготовка изменила P/W/C/T");
+            let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
+            let adm = crate::hwlimits::ram_admission(&cfg, &caps, precision);
+            if !adm.fits {
+                eprintln!("[{group}] P={p} W={w} C={c} T={t} r{rep}: SKIP_RAM");
+                return vec![
+                    group.clone(),
+                    format!("{precision_label}"),
+                    p.to_string(),
+                    w.to_string(),
+                    c.to_string(),
+                    t.to_string(),
+                    rep.to_string(),
+                    "SKIP_RAM".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "-1".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    adm.available_mb.to_string(),
+                    adm.free_at_measurement_mb
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "n/a".into()),
+                    pressure.to_string(),
+                    swap_used.to_string(),
+                    swap_free.to_string(),
+                    adm.short_line(),
+                ];
+            }
+            let first = Arc::new(std::sync::Mutex::new(None::<f64>));
+            let first_c = Arc::clone(&first);
+            let t0 = Instant::now();
+            let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(move |ev: JobEvent| {
+                if let JobEvent::FileProgress { done: 1, .. } = ev {
+                    if let Ok(mut g) = first_c.lock() {
+                        if g.is_none() {
+                            *g = Some(t0.elapsed().as_secs_f64());
+                        }
+                    }
+                }
+            });
+            let sampler = G69RssSampler::start(std::process::id());
+            let res = execute_batch(&s, &src, &Arc::new(AtomicBool::new(false)), &emit);
+            let wall = t0.elapsed().as_secs_f64();
+            let peak_rss = sampler.stop();
+            let ttfc = first.lock().ok().and_then(|g| *g).unwrap_or(-1.0);
+            let report = res.batch.as_ref();
+            let loaded = report.and_then(|r| r.pool_loads).unwrap_or(0);
+            let chunks_done = report
+                .map(|r| r.files.iter().map(|f| f.chunks_done).sum::<usize>())
+                .unwrap_or(0);
+            let chunks_total = report
+                .map(|r| r.files.iter().map(|f| f.chunks_total).sum::<usize>())
+                .unwrap_or(0);
+            let wav = out.join("f0.wav");
+            let audio_s = std::fs::read(&wav)
+                .ok()
+                .filter(|b| b.starts_with(b"RIFF"))
+                .map(|b| b.len().saturating_sub(44) as f64 / 2.0 / 24_000.0)
+                .unwrap_or(0.0);
+            let rtf = if audio_s > 0.0 { wall / audio_s } else { -1.0 };
+            let status = status_override
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| res.status.label().to_string());
+            eprintln!(
+                "[{group}] P={p} W={w} C={c} T={t} r{rep}: {status} | wall {wall:.1} c | \
+                 аудио {audio_s:.1} c | RTF {rtf:.3} | TTFC {ttfc:.2} c | peak RSS {peak_rss} МиБ | \
+                 Pocket {loaded} | чанков {chunks_done}/{chunks_total}"
+            );
+            vec![
+                group.clone(),
+                precision_label.to_string(),
+                p.to_string(),
+                w.to_string(),
+                c.to_string(),
+                t.to_string(),
+                rep.to_string(),
+                status,
+                format!("{wall:.3}"),
+                format!("{audio_s:.3}"),
+                format!("{rtf:.4}"),
+                format!("{ttfc:.3}"),
+                peak_rss.to_string(),
+                loaded.to_string(),
+                chunks_done.to_string(),
+                chunks_total.to_string(),
+                report.map(|r| r.completed()).unwrap_or(0).to_string(),
+                adm.available_mb.to_string(),
+                adm.free_at_measurement_mb
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "n/a".into()),
+                pressure.to_string(),
+                swap_used.to_string(),
+                swap_free.to_string(),
+                res.summary,
+            ]
+        };
+
+        // Заголовок TSV — один раз на файл.
+        if !tsv.exists() || tsv.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+            g69_append_row(
+                &tsv,
+                &[
+                    "group".into(),
+                    "precision".into(),
+                    "P".into(),
+                    "W".into(),
+                    "C".into(),
+                    "T".into(),
+                    "repeat".into(),
+                    "status".into(),
+                    "wall_s".into(),
+                    "audio_s".into(),
+                    "rtf".into(),
+                    "ttfc_s".into(),
+                    "peak_tree_rss_mb".into(),
+                    "loaded_pockets".into(),
+                    "chunks_done".into(),
+                    "chunks_total".into(),
+                    "files_completed".into(),
+                    "admission_available_mb".into(),
+                    "free_at_measurement_mb".into(),
+                    "pressure".into(),
+                    "swap_used_mb".into(),
+                    "swap_free_mb".into(),
+                    "summary".into(),
+                ],
+            );
+        }
+        if warmup {
+            eprintln!("[{group}] прогрев P1W1C1T4 (не входит в матрицу)");
+            let _ = run_one(1, 1, 1, 4, 0, Some("WARMUP"));
+        }
+        for (p, w, c, t) in configs {
+            for rep in 1..=repeats {
+                let row = run_one(p, w, c, t, rep, None);
+                g69_append_row(&tsv, &row);
+            }
+        }
+        eprintln!("[{group}] TSV: {}", tsv.display());
+    }
+
     /// G6.8-FIX/B2: общий production-паритет P/W/C для заданной точности
     /// (execute_batch, не CLI-копии). Каждый кейс ОБЯЗАН быть валидным
     /// (P≤N, W≤N/P, C≤P×W, T≤16) и не меняться при подготовке настроек —

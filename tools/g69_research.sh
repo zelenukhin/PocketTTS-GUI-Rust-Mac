@@ -1,0 +1,49 @@
+#!/bin/zsh
+# G6.9 Research runner: production execute_batch, one group at a time.
+# Не убивает сторонние процессы, не обходит RAM admission, не меняет
+# системные настройки. При нехватке RAM кейсы помечаются SKIP_RAM.
+#
+#   tools/g69_research.sh gate              # только снимок стенда/admission
+#   tools/g69_research.sh run fast          # fast | fast_int8 | slow | slow_int8
+#   tools/g69_research.sh run-all
+#
+# Env (необязательно): SHTORM_TEST_VOICE, SHTORM_G69_REPEATS,
+# SHTORM_G69_CONFIGS, SHTORM_G69_CORPUS, SHTORM_G69_TSV, SHTORM_G69_WARMUP=1.
+set -euo pipefail
+cd "${0:A:h}/.."
+
+export ORT_DYLIB_PATH="${ORT_DYLIB_PATH:-$PWD/deps/onnxruntime/lib/libonnxruntime.dylib}"
+export SHTORM_TEST_VOICE="${SHTORM_TEST_VOICE:-/Volumes/T7/Temp/models/Microsoft Brian.wav}"
+if [[ ! -f "$ORT_DYLIB_PATH" ]]; then
+  echo "нет ORT: $ORT_DYLIB_PATH" >&2
+  exit 1
+fi
+if [[ ! -f "$SHTORM_TEST_VOICE" ]]; then
+  echo "нет тестового голоса: $SHTORM_TEST_VOICE (задайте SHTORM_TEST_VOICE)" >&2
+  exit 1
+fi
+
+run_group() {
+  local group="$1" gate="${2:-0}"
+  echo "=== G6.9 $group ${gate:+(gate only)} ==="
+  SHTORM_G69_GROUP="$group" SHTORM_G69_GATE_ONLY="$gate" \
+    cargo test -p pockettts-gui-rust --release --lib real_g69_matrix \
+      -- --ignored --nocapture --test-threads=1
+}
+
+case "${1:-gate}" in
+  gate)
+    for g in fast fast_int8 slow slow_int8; do run_group "$g" 1; done
+    ;;
+  run)
+    g="${2:?группа: fast|fast_int8|slow|slow_int8}"
+    run_group "$g" 0
+    ;;
+  run-all)
+    for g in fast fast_int8 slow slow_int8; do run_group "$g" 0; done
+    ;;
+  *)
+    echo "usage: $0 gate|run <group>|run-all" >&2
+    exit 2
+    ;;
+esac
