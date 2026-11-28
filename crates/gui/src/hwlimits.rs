@@ -38,6 +38,15 @@ use shtorm_engine::ModelPrecision;
 /// диапазон T, не связан с числом ядер и конфигурацией P/W/C).
 pub const ORT_THREADS_MAX: u32 = 16;
 
+/// Протокольный санитарный предел числа воркеров в кадре Init (R11):
+/// защита дочернего процесса от повреждённого/чужого кадра (аллокации под
+/// 4096 воркеров × 5 ONNX-сессий). Это НЕ аппаратный лимит, но GUI обязан
+/// не предлагать недостижимую топологию: `max_workers_per_process` и
+/// `is_within_cpu_limits` используют этот же предел, поэтому W в диапазонах
+/// ComboBox всегда принимается дочерним процессом. Значение 256 с запасом
+/// покрывает легальные many-core машины (W ≤ N/P ≤ N).
+pub const MAX_IPC_WORKERS: usize = 256;
+
 /// Оценка RAM одного Pocket (5 ONNX-сессий), МиБ — замеры
 /// docs/CPU_BATCH_WORKERS_RESEARCH.md (§4/§11) и M1-бенчмарка
 /// out/parallel_bench (P1W1 RSS 1091 МБ FP32).
@@ -78,8 +87,12 @@ pub struct HardwareCapabilities {
     /// Полный объём физической памяти, МиБ (None — определить не удалось).
     pub total_ram_mb: Option<u64>,
     /// Оценка доступной памяти, МиБ (None — определить не удалось;
-    /// вызовы должны применять `conservative_available_mb`).
+    /// вызовы должны применять `conservative_available_mb`). Это
+    /// ЭВРИСТИКА (см. `estimate_available_mb_pure`), не гарантия.
     pub available_ram_mb: Option<u64>,
+    /// Гарантированно свободная часть оценки (`free_count`), МиБ — только
+    /// для честной диагностики; None — API не дал раздельных данных.
+    pub guaranteed_ram_mb: Option<u64>,
 }
 
 impl HardwareCapabilities {
@@ -109,16 +122,20 @@ impl HardwareCapabilities {
                 logical_cpus: logical_cpus(),
                 total_ram_mb: total_ram_mb(),
                 available_ram_mb: Some(assumed),
+                // Подмена — синтетическая оценка; гарантированной части нет.
+                guaranteed_ram_mb: None,
             };
             if caps.total_ram_mb.is_none_or(|t| t < assumed) {
                 caps.total_ram_mb = Some(assumed);
             }
             return caps;
         }
+        let (available, guaranteed) = available_ram_mb_cached(fresh);
         Self {
             logical_cpus: logical_cpus(),
             total_ram_mb: total_ram_mb(),
-            available_ram_mb: available_ram_mb_cached(fresh),
+            available_ram_mb: available,
+            guaranteed_ram_mb: guaranteed,
         }
     }
 
@@ -129,14 +146,27 @@ impl HardwareCapabilities {
     /// process-global env наблюдали параллельные тесты (R9).
     #[cfg(test)]
     fn detect_inner(fresh: bool) -> Self {
-        let _ = fresh; // кэш в тестах не нужен: значения детерминированы
         if let Some(caps) = injected_caps() {
             return caps;
         }
+        // Явный тестовый режим РЕАЛЬНЫХ измерений (B2): detect()/detect_fresh()
+        // ведут себя как production (кэш TTL / свежий замер). Устанавливается
+        // thread-local guard-ом, не process-global env.
+        if real_measurement_enabled() {
+            let (available, guaranteed) = available_ram_mb_cached(fresh);
+            return Self {
+                logical_cpus: logical_cpus(),
+                total_ram_mb: total_ram_mb(),
+                available_ram_mb: available,
+                guaranteed_ram_mb: guaranteed,
+            };
+        }
+        let _ = fresh; // детерминированные значения — кэш не нужен
         Self {
             logical_cpus: TEST_DEFAULT_LOGICAL_CPUS,
             total_ram_mb: Some(TEST_DEFAULT_RAM_MB),
             available_ram_mb: Some(TEST_DEFAULT_RAM_MB),
+            guaranteed_ram_mb: Some(TEST_DEFAULT_RAM_MB),
         }
     }
 
@@ -151,6 +181,9 @@ impl HardwareCapabilities {
             logical_cpus,
             total_ram_mb,
             available_ram_mb,
+            // Для подставных caps раздельных данных нет: «гарантированная»
+            // часть равна переданной оценке (никаких выдуманных значений).
+            guaranteed_ram_mb: available_ram_mb,
         }
     }
 
@@ -159,11 +192,15 @@ impl HardwareCapabilities {
         self.logical_cpus.max(1)
     }
 
-    /// Жёсткий потолок воркеров при данном P: W ≤ floor(N / P)
-    /// (инвариант P × W ≤ N); минимум 1.
+    /// Жёсткий потолок воркеров при данном P:
+    /// W ≤ min(floor(N / P), MAX_IPC_WORKERS); минимум 1. Протокольный
+    /// предел входит в ту же формулу, что GUI/валидация/клампы, — GUI не
+    /// обещает топологию, которую дочерний процесс отвергнет (R11).
     pub fn max_workers_per_process(&self, processes: u32) -> u32 {
         let p = processes.max(1);
-        (self.max_processes() / p).max(1)
+        (self.max_processes() / p)
+            .max(1)
+            .min(MAX_IPC_WORKERS as u32)
     }
 
     /// Консервативная оценка доступной RAM, когда системный API не дал
@@ -193,6 +230,38 @@ fn injected_caps() -> Option<HardwareCapabilities> {
     INJECTED_CAPS.with(|c| c.borrow().clone())
 }
 
+// B2: режим РЕАЛЬНЫХ измерений для явно запускаемых real-тестов. Не env:
+// thread-local guard, параллельные тесты не затронуты.
+#[cfg(test)]
+thread_local! {
+    static REAL_MEASUREMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn real_measurement_enabled() -> bool {
+    REAL_MEASUREMENT.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub struct RealMeasurementGuard(bool);
+
+#[cfg(test)]
+impl Drop for RealMeasurementGuard {
+    fn drop(&mut self) {
+        REAL_MEASUREMENT.with(|c| c.set(self.0));
+    }
+}
+
+/// Включить на время (guard) реальные detect()/detect_fresh() в тестовой
+/// сборке: каждый вызов измеряет актуальную RAM (detect — с кэшем TTL,
+/// detect_fresh — без кэша), как в production. Вложенные guard-ы
+/// восстанавливают предыдущее состояние.
+#[cfg(test)]
+pub fn with_real_measurement() -> RealMeasurementGuard {
+    let previous = REAL_MEASUREMENT.with(|c| c.replace(true));
+    RealMeasurementGuard(previous)
+}
+
 /// Инъекция характеристик до конца области видимости (R9): guard
 /// восстанавливает предыдущее значение на Drop.
 #[cfg(test)]
@@ -217,17 +286,6 @@ pub fn inject_caps(caps: HardwareCapabilities) -> CapsInjection {
 pub fn with_injected_caps<R>(caps: HardwareCapabilities, f: impl FnOnce() -> R) -> R {
     let _guard = inject_caps(caps);
     f()
-}
-
-/// Реальные системные измерения даже в тестовой сборке — для явно
-/// запускаемых real-тестов (`--ignored`, по одному устройству на процесс).
-#[cfg(test)]
-pub fn detect_measured() -> HardwareCapabilities {
-    HardwareCapabilities {
-        logical_cpus: logical_cpus(),
-        total_ram_mb: total_ram_mb(),
-        available_ram_mb: measure_available_ram_mb(),
-    }
 }
 
 /// N — логические ядра CPU (статическая характеристика: кэшируется на
@@ -324,9 +382,17 @@ pub struct MemorySnapshot {
     pub free_pages: u64,
     /// `inactive_count` — очередь inactive (включает anonymous-страницы).
     pub inactive_pages: u64,
+    /// `active_count` — очередь active (для нижней границы пересечения).
+    pub active_pages: u64,
+    /// `wire_count` — wired-страницы (для нижней границы пересечения).
+    pub wire_pages: u64,
     /// `external_page_count` — все file-backed резидентные страницы
-    /// (по всем очередям; XNU). Верхняя граница file-backed части inactive.
+    /// (по всем очередям; XNU). Верхняя граница file-backed части inactive,
+    /// НЕ фактическое пересечение (см. `file_inactive_upper_bound_pages`).
     pub external_pages: u64,
+    /// `internal_page_count` — anonymous резидентные страницы (все очереди).
+    /// Для нижней границы file-backed inactive.
+    pub internal_pages: u64,
     /// `purgeable_count` — РЕЗИДЕНТНЫЕ volatile-purgeable страницы, уже
     /// входящие в active/inactive (XNU vm_resident.c). Отдельно НЕ
     /// складывается (R2: двойной учёт).
@@ -340,57 +406,99 @@ pub struct MemorySnapshot {
     pub swap_avail_mb: u64,
 }
 
-/// Чистая консервативная модель доступной RAM (R2/R3):
-/// 1) `free_count` — доступно немедленно;
-/// 2) `inactive` учитывается file-backed частью
-///    `min(inactive, external)` — такие страницы вытесняются без записи в
-///    swap; anonymous-часть inactive — ТОЛЬКО в пределах свободного swap
-///    (`vm.swapusage.xsu_avail`): больше, чем туда поместится, не
-///    обещается (macOS умеет растить swap, но рост не предполагается);
-/// 3) `purgeable` не добавляется: это счётчик резидентных страниц, уже
-///    входящих в active/inactive (прежняя формула free+inactive+purgeable
-///    дважды считала purgeable-inactive и добавляла purgeable-active);
-/// 4) давление: Normal/Warning — reclaim разрешён; Critical и неизвестное
-///    давление (отказ API) — только free. Warning сам по себе не обнуляет
-///    оценку: иначе на любой загруженной машине (давление warning —
-///    обычное состояние при активном swap) приложение отказывало бы даже
-///    1 Pocket; при исчерпанном swap anonymous-кредит автоматически 0;
-/// 5) speculative не добавляется (уже в free); compressor не считается
-///    доступным.
+/// ВЕРХНЯЯ граница числа file-backed страниц в очереди inactive:
+/// `min(inactive, external)`. Это НЕ фактическое пересечение множеств:
+/// при inactive=external=5000 и распределении «все external в active, все
+/// inactive anonymous» пересечение равно 0, а верхняя граница — 5000.
+pub fn file_inactive_upper_bound_pages(s: &MemorySnapshot) -> u64 {
+    s.inactive_pages.min(s.external_pages)
+}
+
+/// ДОКАЗУЕМАЯ НИЖНЯЯ граница file-backed inactive — максимум из двух
+/// независимых оценок по агрегатам XNU:
+/// 1) anonymous inactive ≤ internal (все anonymous-страницы) ⇒
+///    file_inactive = inactive − anon_inactive ≥ inactive − internal;
+/// 2) file-backed вне inactive ≤ active + wire + speculative ⇒
+///    file_inactive ≥ external − (active + wire + speculative).
 ///
-/// Оценка — НЕ гарантия отсутствия OOM: она снимается до загрузки Pocket,
-/// возможно конкурентное потребление памяти другими процессами; резерв
-/// `RAM_RESERVE_MB` покрывает остаточную погрешность.
+/// На реальной загруженной машине граница часто равна 0 (anonymous
+/// доминируют) — поэтому как оценка ДОСТУПНОГО она не используется:
+/// допуск отвергал бы почти всё. Она документирует предел знания и
+/// проверяется тестами (эвристика не выдаётся за нижнюю границу).
+pub fn file_inactive_lower_bound_pages(s: &MemorySnapshot) -> u64 {
+    let by_internal = s.inactive_pages.saturating_sub(s.internal_pages);
+    let non_inactive = s
+        .active_pages
+        .saturating_add(s.wire_pages)
+        .saturating_add(s.speculative_pages);
+    let by_external = s.external_pages.saturating_sub(non_inactive);
+    by_internal.max(by_external)
+}
+
+/// Доля ВЕРХНЕЙ границы file-backed inactive, принимаемая за доступную:
+/// Normal — 1/2, Warning — 1/4. Это явно ограниченная эвристика: истинное
+/// пересечение неизвестно и лежит в [lower, upper]; максимальная ошибка
+/// (переоценка) равна самому кредиту, т.е. ≤ upper/2 (Normal) и ≤ upper/4
+/// (Warning). Резерв 1500 МиБ НЕ является доказательством покрытия этой
+/// ошибки — он покрывает лишь типичную погрешность/потребление GUI.
+fn file_inactive_credit_pages(s: &MemorySnapshot) -> u64 {
+    let divisor = match s.pressure {
+        MemoryPressure::Normal => 2,
+        MemoryPressure::Warning => 4,
+        MemoryPressure::Critical | MemoryPressure::Unknown => return 0,
+    };
+    file_inactive_upper_bound_pages(s) / divisor
+}
+
+/// Оценка доступной RAM (R2/R3, B1):
+/// 1) `free_count` — ГАРАНТИРОВАННО доступно немедленно (speculative уже
+///    входит в free_count — SDK mach/vm_statistics.h);
+/// 2) file-backed inactive — только ЧАСТЬ верхней границы
+///    `min(inactive, external)` (1/2 Normal, 1/4 Warning): распределение
+///    очередей по типам страниц SDK/XNU не отдаёт, поэтому это
+///    эвристика с явной границей ошибки, а не фактическое пересечение;
+///    dirty file-backed могут требовать writeback;
+/// 3) anonymous inactive НЕ кредитуется: swap — не свободная физическая
+///    RAM; выгрузка требует I/O и времени, а свободный swap ничего не
+///    говорит об устойчивой пропускной способности. `vm.swapusage`
+///    снимается для диагностики и guard-а, но в сумму не входит;
+/// 4) `purgeable_count` не добавляется (резидентные страницы уже в
+///    active/inactive — прежняя формула считала их дважды, R2);
+/// 5) давление: Normal — кредит upper/2; Warning — upper/4; Critical и
+///    Unknown (отказ API) — только free;
+/// 6) speculative не складывается; compressor не считается доступным.
+///
+/// Оценка — НЕ гарантия отсутствия OOM и не доказанная нижняя граница:
+/// возможны и переоценка (если inactive в основном anonymous/dirty), и
+/// недооценка (file-backed inactive больше кредита). Границы: истинное
+/// file-backed inactive ∈ [lower_bound, upper_bound] (функции выше),
+/// ошибка эвристики ≤ кредита. Резерв `RAM_RESERVE_MB` — типичный запас,
+/// не доказательство.
 pub fn estimate_available_mb_pure(s: &MemorySnapshot) -> u64 {
     let to_mb = |pages: u64| pages.saturating_mul(s.page_size) / (1024 * 1024);
     let free = to_mb(s.free_pages);
-    let reclaimable = match s.pressure {
-        MemoryPressure::Normal | MemoryPressure::Warning => true,
-        // Critical/Unknown: система уже под давлением или состояние
-        // неизвестно — reclaim не обещается.
-        MemoryPressure::Critical | MemoryPressure::Unknown => false,
-    };
-    if !reclaimable {
-        return free;
-    }
-    let file_backed_inactive = s.inactive_pages.min(s.external_pages);
-    // Anonymous inactive: только в пределах СВОБОДНОГО swap (байты →
-    // страницы). Swap исчерпан → кредит 0 (file-backed всё равно доступен).
-    let anon_inactive = s.inactive_pages.saturating_sub(file_backed_inactive);
-    let swap_credit_pages = s
-        .swap_avail_mb
-        .saturating_mul(1024 * 1024)
-        .checked_div(s.page_size.max(1))
-        .unwrap_or(0);
-    let anon_reclaim = anon_inactive.min(swap_credit_pages);
-    free.saturating_add(to_mb(file_backed_inactive))
-        .saturating_add(to_mb(anon_reclaim))
+    free.saturating_add(to_mb(file_inactive_credit_pages(s)))
 }
 
-/// Свежая оценка доступной RAM, МиБ (без кэша).
+/// Гарантированно доступная часть оценки: только `free_count`. Не зависит
+/// от эвристики и давления (для честной диагностики в GUI/отказе).
+pub fn guaranteed_available_mb(s: &MemorySnapshot) -> u64 {
+    s.free_pages
+        .saturating_mul(s.page_size)
+        .saturating_div(1024 * 1024)
+}
+
+/// Свежие оценки RAM, МиБ (без кэша): (эвристическая доступная,
+/// гарантированно свободная `free_count`). Обе — из ОДНОГО снимка.
 #[cfg(target_os = "macos")]
-fn measure_available_ram_mb() -> Option<u64> {
-    Some(estimate_available_mb_pure(&memory_snapshot()?))
+fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
+    match memory_snapshot() {
+        Some(s) => (
+            Some(estimate_available_mb_pure(&s)),
+            Some(guaranteed_available_mb(&s)),
+        ),
+        None => (None, None),
+    }
 }
 
 /// Снимок `host_statistics64(HOST_VM_INFO64)` + давление + swap.
@@ -434,7 +542,10 @@ fn memory_snapshot() -> Option<MemorySnapshot> {
         page_size: page as u64,
         free_pages: stats.free_count as u64,
         inactive_pages: stats.inactive_count as u64,
+        active_pages: stats.active_count as u64,
+        wire_pages: stats.wire_count as u64,
         external_pages: stats.external_page_count as u64,
+        internal_pages: stats.internal_page_count as u64,
         purgeable_pages: stats.purgeable_count as u64,
         speculative_pages: stats.speculative_count as u64,
         compressor_pages: stats.compressor_page_count as u64,
@@ -445,7 +556,7 @@ fn memory_snapshot() -> Option<MemorySnapshot> {
 }
 
 /// `kern.memorystatus_vm_pressure_level` → давление; ошибка API — None
-/// (модель считает это консервативно, как Warning).
+/// (модель трактует неизвестное давление как Critical: только free).
 #[cfg(target_os = "macos")]
 fn memory_pressure_level() -> Option<MemoryPressure> {
     let mut level: libc::c_int = 0;
@@ -496,29 +607,30 @@ fn swap_usage_mb() -> Option<(u64, u64)> {
 }
 
 /// Динамическая оценка RAM с коротким кэшем (GUI опрашивает каждый кадр);
-/// `fresh` — принудительное измерение перед запуском задания.
-#[cfg(not(test))]
-fn available_ram_mb_cached(fresh: bool) -> Option<u64> {
+/// `fresh` — принудительное измерение перед запуском задания (B2: real-тесты
+/// используют этот же путь через `with_real_measurement`, поэтому снимок
+/// НЕ замораживается на весь цикл — detect_fresh всегда измеряет заново).
+fn available_ram_mb_cached(fresh: bool) -> (Option<u64>, Option<u64>) {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     const TTL: Duration = Duration::from_millis(1500);
-    type RamCache = Mutex<Option<(Instant, Option<u64>)>>;
+    type RamCache = Mutex<Option<(Instant, Option<u64>, Option<u64>)>>;
     static CACHE: OnceLock<RamCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if !fresh {
         if let Ok(g) = cache.lock() {
-            if let Some((at, value)) = *g {
+            if let Some((at, available, guaranteed)) = *g {
                 if at.elapsed() < TTL {
-                    return value;
+                    return (available, guaranteed);
                 }
             }
         }
     }
-    let value = measure_available_ram_mb();
+    let measured = measure_memory_mb();
     if let Ok(mut g) = cache.lock() {
-        *g = Some((Instant::now(), value));
+        *g = Some((Instant::now(), measured.0, measured.1));
     }
-    value
+    measured
 }
 
 /// Полный объём физической памяти, МиБ (Windows — GlobalMemoryStatusEx).
@@ -528,11 +640,13 @@ fn total_ram_mb() -> Option<u64> {
     *CACHE.get_or_init(|| global_memory_status().map(|st| st.ullTotalPhys / (1024 * 1024)))
 }
 
-/// Оценка доступной RAM, МиБ (Windows — ullAvailPhys; прежний механизм
-/// G6.6 сохранён: это уже консервативная системная оценка доступного).
+/// Оценки RAM, МиБ (Windows — ullAvailPhys; прежний механизм G6.6
+/// сохранён: это уже системная оценка доступного). Отдельного «free-only»
+/// счётчика Windows не даёт — гарантированная часть равна той же оценке.
 #[cfg(windows)]
-fn measure_available_ram_mb() -> Option<u64> {
-    global_memory_status().map(|st| st.ullAvailPhys / (1024 * 1024))
+fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
+    let available = global_memory_status().map(|st| st.ullAvailPhys / (1024 * 1024));
+    (available, available)
 }
 
 #[cfg(windows)]
@@ -551,8 +665,8 @@ fn total_ram_mb() -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn measure_available_ram_mb() -> Option<u64> {
-    None
+fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
+    (None, None)
 }
 
 // ============================================================================
@@ -629,21 +743,24 @@ pub fn estimate_ram_required_mb(cfg: &ParallelSettings, precision: ModelPrecisio
     pockets.saturating_mul(ram_per_pocket_mb(precision))
 }
 
-/// Итог проверки RAM конфигурации (ТЗ §5.4–5.5). Жёсткое условие допуска:
-/// `required ≤ available`, где required включает минимальный резерв
-/// (GUI/ОС/звукокодирование), а available — системная оценка доступной
-/// памяти (или явно документированный консервативный fallback, если
-/// системный API не ответил: отсутствие информации ≠ неограниченная
-/// память). Оценка — не гарантия отсутствия OOM: давление памяти меняется
-/// во время работы, поэтому перед запуском выполняется повторная проверка.
+/// Итог проверки RAM конфигурации (ТЗ §5.4–5.5, B1). Жёсткое условие
+/// допуска: `required ≤ available`, где required включает резерв
+/// (GUI/ОС/звукокодирование), а available — ЭВРИСТИЧЕСКАЯ оценка (см.
+/// `estimate_available_mb_pure`); `guaranteed_mb` — доказанно свободная
+/// часть (`free_count`). Оценка не является гарантией отсутствия OOM,
+/// резерв не является доказательством покрытия ошибки эвристики; перед
+/// запуском выполняется свежий замер.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RamAdmission {
     /// Проходит ли конфигурация по RAM (жёсткое условие запуска).
     pub fits: bool,
     /// Требуемая RAM вместе с резервом, МиБ.
     pub required_mb: u64,
-    /// Оценка доступной RAM, МиБ (системная или консервативная).
+    /// Эвристическая оценка доступной RAM, МиБ.
     pub available_mb: u64,
+    /// Гарантированно свободная часть (`free_count`), МиБ; для подставных
+    /// caps без раздельных данных равна `available_mb`.
+    pub guaranteed_mb: u64,
     /// true — доступная RAM получена системным API; false — консервативный
     /// fallback (в GUI отображается пояснением, запуску не мешает).
     pub measured: bool,
@@ -656,30 +773,38 @@ pub fn ram_admission(
     precision: ModelPrecision,
 ) -> RamAdmission {
     let required = estimate_ram_required_mb(cfg, precision).saturating_add(RAM_RESERVE_MB);
-    let (available, measured) = match caps.available_ram_mb {
-        Some(v) => (v, true),
-        None => (caps.conservative_available_mb(), false),
+    let (available, guaranteed, measured) = match caps.available_ram_mb {
+        Some(v) => (v, caps.guaranteed_ram_mb.unwrap_or(v).min(v), true),
+        None => {
+            // Fallback: раздельных данных нет — «гарантированная» часть
+            // равна консервативной оценке (не выдумываем больше).
+            let f = caps.conservative_available_mb();
+            (f, f, false)
+        }
     };
     RamAdmission {
         fits: available >= required,
         required_mb: required,
         available_mb: available,
+        guaranteed_mb: guaranteed,
         measured,
     }
 }
 
 impl RamAdmission {
-    /// Строка для информационной строки GUI (краткая оценка).
+    /// Строка для информационной строки GUI (краткая оценка с честным
+    /// разделением «эвристика» / «гарантированно свободно»).
     pub fn short_line(&self) -> String {
         let avail = format_gb(self.available_mb);
+        let guaranteed = format_gb(self.guaranteed_mb);
         if self.measured {
             format!(
-                "RAM ≈ {avail} доступно · требуется ≈ {}",
+                "RAM ≈ {avail} (оценка; гарантированно свободно {guaranteed}) · требуется ≈ {}",
                 format_gb(self.required_mb)
             )
         } else {
             format!(
-                "RAM ≈ {avail} (консервативная оценка, системный API не ответил) · требуется ≈ {}",
+                "RAM ≈ {avail} (консервативная оценка, системный API не ответил;                  гарантированно свободно {guaranteed}) · требуется ≈ {}",
                 format_gb(self.required_mb)
             )
         }
@@ -704,6 +829,9 @@ impl RamAdmission {
             cfg.total_pockets(),
             loaded,
             RAM_PER_POCKET_INT8_MB,
+        ) + &format!(
+            ". Оценка доступной RAM — консервативная эвристика (гарантированно свободно              ≈ {}); резерв не является доказательством покрытия ошибки оценки",
+            format_gb(self.guaranteed_mb)
         )
     }
 }
@@ -820,6 +948,28 @@ mod tests {
         assert!(!is_within_cpu_limits(&ps(1, 1, 1, 0), &n8));
         assert!(!is_within_cpu_limits(&ps(1, 1, 1, 17), &n8));
         assert!(is_within_cpu_limits(&ps(1, 1, 1, 16), &n8));
+    }
+
+    /// R11: протокольный предел Init согласован с моделью ограничений —
+    /// GUI/клампы не предлагают W, который дочерний процесс отвергнет.
+    #[test]
+    fn protocol_worker_limit_is_consistent_with_validation() {
+        assert_eq!(
+            MAX_IPC_WORKERS,
+            crate::hybrid::MAX_IPC_WORKERS,
+            "единый протокольный предел в hwlimits и hybrid"
+        );
+        let huge = HardwareCapabilities::new(1024, Some(1024 * 1024), Some(1024 * 1024));
+        assert_eq!(huge.max_workers_per_process(1), 256);
+        assert_eq!(combo_ranges(&ps(1, 1, 1, 1), &huge).max_workers, 256);
+        let mut cfg = ps(1, 300, 300, 1);
+        assert!(!is_within_cpu_limits(&cfg, &huge), "W=300 > 256 отвергнут");
+        assert!(clamp_to_hardware(&mut cfg, &huge));
+        assert_eq!(
+            cfg.workers_per_process, 256,
+            "кламп до протокольного предела"
+        );
+        assert!(is_within_cpu_limits(&cfg, &huge));
     }
 
     /// ТЗ §11.2: превышение C×T над N — предупреждение, НЕ блокирует
@@ -1050,6 +1200,10 @@ mod tests {
         let adm = ram_admission(&ps(1, 2, 2, 4), &half, FP32);
         assert!(!adm.measured);
         assert_eq!(adm.available_mb, RAM_ASSUMED_AVAILABLE_MB);
+        assert_eq!(
+            adm.guaranteed_mb, adm.available_mb,
+            "fallback: раздельных данных нет — гарантированная часть равна оценке"
+        );
         assert!(adm.fits, "2×1100+1500=3700 ≤ 4096");
         // невлезающая конфигурация отказывается и на fallback-оценке
         let adm = ram_admission(&ps(1, 4, 4, 4), &half, FP32);
@@ -1074,7 +1228,7 @@ mod tests {
         assert!(!adm.fits, "5900 > 4096 — консервативный лимит действует");
     }
 
-    // ===== R2/R3: чистая модель доступной RAM (инъекционные данные) =====
+    // ===== R2/R3/B1: чистая модель доступной RAM (инъекционные данные) =====
 
     const PAGE: u64 = 16 * 1024;
     fn snap(free: u64, inactive: u64, external: u64, purgeable: u64) -> MemorySnapshot {
@@ -1082,7 +1236,10 @@ mod tests {
             page_size: PAGE,
             free_pages: free,
             inactive_pages: inactive,
+            active_pages: 0,
+            wire_pages: 0,
             external_pages: external,
+            internal_pages: 0,
             purgeable_pages: purgeable,
             speculative_pages: 0,
             compressor_pages: 0,
@@ -1114,53 +1271,99 @@ mod tests {
             estimate_available_mb_pure(&a),
             estimate_available_mb_pure(&c)
         );
-        // формула = free + file-backed inactive (min(inactive, external))
-        // min(inactive=2000, external=3000) = 2000
-        assert_eq!(estimate_available_mb_pure(&a), mb(1000) + mb(2000));
+        // Normal: free + upper/2, upper = min(inactive=2000, external=3000)
+        assert_eq!(estimate_available_mb_pure(&a), mb(1000) + mb(1000));
     }
 
-    /// R3: anonymous inactive не обещается — учитывается только
-    /// file-backed часть; при давлении/исчерпанном swap — только free.
+    /// B1: одинаковая агрегатная картина может скрывать РАЗНОЕ
+    /// распределение страниц. Верхняя граница пересечения не равна
+    /// фактическому пересечению; нижняя граница может быть 0. Модель
+    /// кредитует долю верхней границы (эвристика), и её максимальная
+    /// ошибка равна кредиту — это зафиксировано в документации.
     #[test]
-    fn available_model_is_conservative() {
-        // inactive=5000, file-backed всего 1000 → считается 1000, не 5000
-        let s = snap(1000, 5000, 1000, 0);
-        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(1000));
-        // critical/unknown → только free (reclaim не обещается)
+    fn heuristic_bounds_and_distribution_counterexample() {
+        // inactive=5000, external=5000; все external могут быть в active,
+        // а все inactive — anonymous (internal=5000): пересечение = 0.
+        let mut s = snap(1000, 5000, 5000, 0);
+        s.internal_pages = 5000; // все inactive могут быть anonymous
+        s.active_pages = 5000; // и все external — в active
+        assert_eq!(
+            file_inactive_lower_bound_pages(&s),
+            0,
+            "доказуемая нижняя граница пересечения — 0"
+        );
+        assert_eq!(
+            file_inactive_upper_bound_pages(&s),
+            5000,
+            "верхняя граница — min(inactive, external)"
+        );
+        assert!(file_inactive_lower_bound_pages(&s) <= file_inactive_upper_bound_pages(&s));
+        // Normal: кредит = половина верхней границы, НЕ пересечение
+        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(2500));
+        // Максимальная переоценка эвристики = кредит (2500 страниц)
+        let max_overestimate_pages = file_inactive_upper_bound_pages(&s) / 2;
+        assert_eq!(max_overestimate_pages, 2500);
+        // Другая (невидимая счётчикам) раскладка тех же агрегатов:
+        // четыре разных распределения дают ОДИН результат — модель
+        // сознательно distribution-blind.
+        let mut s2 = snap(1000, 5000, 5000, 0);
+        s2.internal_pages = 0; // все inactive могут быть file-backed
+        s2.active_pages = 5000;
+        s2.wire_pages = 0;
+        assert_eq!(estimate_available_mb_pure(&s2), mb(1000) + mb(2500));
+        // Вторая нижняя граница: external вне inactive ограничен
+        // active+wire+speculative → file_inactive ≥ external − non_inactive
+        let mut s3 = snap(1000, 5000, 5000, 0);
+        s3.internal_pages = 10000; // первая граница = 0
+        s3.active_pages = 1000;
+        s3.wire_pages = 500;
+        assert_eq!(
+            file_inactive_lower_bound_pages(&s3),
+            3500,
+            "external − (active+wire+spec) = 5000−1500"
+        );
+        assert!(file_inactive_lower_bound_pages(&s3) <= file_inactive_upper_bound_pages(&s3));
+    }
+
+    /// R3/B1: давление и swap. Кредит — upper/2 (Normal), upper/4
+    /// (Warning), 0 (Critical/Unknown). Swap в сумму НЕ входит: свободный
+    /// swap — не свободная физическая RAM; выгрузка требует I/O. Поля
+    /// swap снимаются для диагностики и не меняют оценку.
+    #[test]
+    fn available_model_pressure_and_swap_policy() {
+        let base = snap(1000, 5000, 2000, 0);
+        assert_eq!(
+            estimate_available_mb_pure(&base),
+            mb(1000) + mb(1000),
+            "Normal: free + min(5000,2000)/2"
+        );
+        let mut warning = base;
+        warning.pressure = MemoryPressure::Warning;
+        assert_eq!(
+            estimate_available_mb_pure(&warning),
+            mb(1000) + mb(500),
+            "Warning: upper/4"
+        );
         for pressure in [MemoryPressure::Critical, MemoryPressure::Unknown] {
-            let mut s = snap(1000, 5000, 5000, 0);
+            let mut s = base;
             s.pressure = pressure;
             assert_eq!(
                 estimate_available_mb_pure(&s),
                 mb(1000),
-                "давление {pressure:?}: reclaim не обещается"
+                "давление {pressure:?}: только free"
             );
         }
-        // warning: file-backed inactive учитывается (warning — обычное
-        // состояние машины с активным swap)
-        let mut s = snap(1000, 5000, 5000, 0);
-        s.pressure = MemoryPressure::Warning;
-        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(5000));
-        // anonymous inactive сверх file-backed: кредит ограничен свободным
-        // swap; swap исчерпан → кредита нет, file-backed остаётся
-        let mut s = snap(1000, 5000, 2000, 0); // anon inactive = 3000
-        s.pressure = MemoryPressure::Warning;
-        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(2000));
+        // swap-поля не участвуют в оценке (ни нулевой, ни исчерпанный, ни
+        // свободный swap не меняет результат)
+        let mut s = base;
         s.swap_total_mb = 4096;
         s.swap_avail_mb = 0;
-        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(2000));
-        // свободный swap меньше anonymous inactive → кредит = swap
-        s.swap_avail_mb = 16; // 16 МиБ = 1024 страницы по 16 КиБ
-        assert_eq!(
-            estimate_available_mb_pure(&s),
-            mb(1000) + mb(2000) + mb(1024)
-        );
-        // swap с запасом → весь anonymous inactive учтён
-        s.swap_avail_mb = 1024;
-        assert_eq!(
-            estimate_available_mb_pure(&s),
-            mb(1000) + mb(2000) + mb(3000)
-        );
+        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(1000));
+        s.swap_avail_mb = 4096;
+        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(1000));
+        // гарантированная часть — только free и не зависит от эвристики
+        assert_eq!(guaranteed_available_mb(&s), mb(1000));
+        assert!(guaranteed_available_mb(&s) <= estimate_available_mb_pure(&s));
     }
 
     /// Сообщения: требуемый/доступный объём и рекомендация присутствуют.
@@ -1180,9 +1383,18 @@ mod tests {
         assert!(msg.contains("P×W = 4"), "настроенное число названо: {msg}");
         assert!(msg.contains("INT8"), "предложение INT8 есть: {msg}");
         assert!(
-            adm.short_line().contains("доступно"),
-            "{}",
+            adm.short_line().contains("оценка"),
+            "эвристика названа честно: {}",
             adm.short_line()
+        );
+        assert!(
+            adm.short_line().contains("гарантированно свободно"),
+            "гарантированная часть показана: {}",
+            adm.short_line()
+        );
+        assert!(
+            msg.contains("эвристика") && msg.contains("гарантированно свободно"),
+            "отказ не выдаёт оценку за гарантию: {msg}"
         );
         // fallback-оценка явно помечена
         let nothing = HardwareCapabilities::new(8, None, None);
@@ -1217,11 +1429,17 @@ mod tests {
     fn platform_memory_measurement_is_sane() {
         assert!(logical_cpus() >= 1, "N от ОС");
         let total = total_ram_mb().expect("hw.memsize доступен на macOS");
-        let avail = measure_available_ram_mb().expect("host_statistics64 доступен");
+        let (avail, guaranteed) = measure_memory_mb();
+        let avail = avail.expect("host_statistics64 доступен");
+        let guaranteed = guaranteed.expect("free_count доступен");
         assert!(avail <= total, "доступная ≤ установленной");
-        assert!(avail > 0);
+        assert!(guaranteed <= avail, "гарантированная часть ≤ оценки");
         // Счётчики снимка согласованы; давление и swap читаются.
         let s = memory_snapshot().expect("снимок памяти");
+        assert!(
+            file_inactive_lower_bound_pages(&s) <= file_inactive_upper_bound_pages(&s),
+            "нижняя граница пересечения ≤ верхней"
+        );
         assert_eq!(s.page_size as i64, unsafe {
             libc::sysconf(libc::_SC_PAGESIZE)
         });
