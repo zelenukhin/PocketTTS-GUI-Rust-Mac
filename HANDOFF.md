@@ -28,7 +28,12 @@ B1 (модель v3, swap не кредитуется) реальные parity/R
 ГиБ при требуемых 2.1–5.8); матрица M1 — все отказы. Подробности —
 `docs/G68_FIX_REPORT.md`. CLI smoke — SHA `49a8ad38…`
 (эталон, семантика синтеза не менялась). Все findings review закрыты,
-кроме R7 (DEFER до G6.10). **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
+кроме R7 (DEFER до G6.10). B-final (free-at-measurement, bounded shutdown)
+выполнен; checkpoint B принят условно. **G6.9 — BLOCKED — RAM:** стенд под
+давлением (free 0.04–0.6 ГиБ, pressure warning, swap used ~6.7 ГиБ),
+admission v3 отклоняет все кейсы (0 реальных прогонов); harness/корпус/
+методика готовы — `docs/G69_M1_PARALLEL_RESEARCH.md`,
+`tools/g69_research.sh`. **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
 допустимые диапазоны определяются реальными характеристиками компьютера
 (P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..16; N — логические ядра ОС);
 на macOS работает bounded-эвристика доступной RAM (G6.8-FIX/B1:
@@ -238,6 +243,18 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     `cargo test --workspace` 340/0/20 ignored (один флейк в 13 прогонах),
     fmt/clippy чисты. **Следующий шаг — G6.8 FIX только после внешней
     приёмки; PR не сливать.**
+
+
+14. **G6.9 Research (2026-11-28) — BLOCKED — RAM (PR #1).**
+    Подготовлены: синтетический корпус `tests/g69/corpus_ru_long.txt`
+    (124 чанка, SHA `541ce2a9…`), production-harness `real_g69_matrix`
+    (execute_batch, 4 группы, TSV wall/audio/RTF/TTFC/RSS/Pocket/swap/
+    pressure, SKIP_RAM без обхода admission), runner
+    `tools/g69_research.sh gate|run|run-all`, методика
+    `docs/G69_M1_PARALLEL_RESEARCH.md`. Gate: 0/11 кейсов проходят
+    RAM-допуск v3 (оценка 0.9–1.1 ГиБ при требуемых 2.1–5.8) — реальные
+    прогоны не выполнялись, RESEARCH READY не объявлялся. Нужно вручную
+    освободить RAM (ориентиры и команды — §5 отчёта); G6.10 не начинать.
 
 ## Исследование CoreML/MLX (B1–B5) — завершено 2026-11-15
 
