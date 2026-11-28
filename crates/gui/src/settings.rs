@@ -313,58 +313,32 @@ impl Default for ParallelSettings {
     }
 }
 
-/// Лимиты параллельной обработки (процессы, чанки) — CPU-конфигурация.
-pub fn parallel_limits() -> (u32, u32) {
-    (2, 2)
-}
-
-/// Оценка RAM одного CPU-воркера (Pocket, 5 ONNX-сессий), МБ — по замерам
-/// docs/CPU_BATCH_WORKERS_RESEARCH.md (Slow FP32 ~0.85–1 ГБ, INT8 ~0.5 ГБ).
-fn ram_per_worker_mb(precision: ModelPrecision) -> u64 {
-    match precision {
-        ModelPrecision::Fp32 => 1100,
-        ModelPrecision::Int8 => 700,
-    }
-}
-
-/// Свободная RAM системы, МБ (None — определить не удалось).
-pub fn available_ram_mb() -> Option<u64> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
-            Some(st.ullAvailPhys / (1024 * 1024))
-        } else {
-            None
-        }
-    }
-    #[cfg(not(windows))]
-    None
-}
-
+/// G6.8: лимиты параллельной обработки определяются реальными
+/// характеристиками компьютера (см. `hwlimits`): жёсткие диапазоны
+/// `1 ≤ P ≤ N`, `1 ≤ W ≤ floor(N/P)`, `1 ≤ C ≤ P×W`, `1 ≤ T ≤ 16`,
+/// где N — логические ядра CPU (`available_parallelism`, без таблиц
+/// процессоров — новые поколения Apple Silicon поддерживаются
+/// автоматически). Фиксированные потолки (P≤2, W≤2, P×W≤4) сняты;
+/// RAM-допуск (оценка + резерв) — `hwlimits::ram_admission`, проверяется
+/// в GUI предупреждением и повторно перед запуском задания.
 impl ParallelSettings {
     pub fn total_pockets(&self) -> u32 {
         self.processes.saturating_mul(self.workers_per_process)
     }
 
-    /// Зажим в жёсткие диапазоны (валидация ТЗ G6.7 §7:
-    /// C ≤ P×W; общий предел P×W ≤ 4 Pocket; T ≤ 16; без переполнений).
-    pub fn clamp(&mut self) {
-        let (pmax, wmax) = parallel_limits();
-        self.processes = self.processes.clamp(1, pmax);
-        self.workers_per_process = self.workers_per_process.clamp(1, wmax);
-        // общий предел Pocket: не более 4 на задание (первая реализация G6.7)
-        while self.total_pockets() > 4 && self.workers_per_process > 1 {
-            self.workers_per_process -= 1;
-        }
-        if self.total_pockets() > 4 && self.processes > 1 {
-            self.processes = 1;
-        }
-        self.ort_threads = self.ort_threads.clamp(1, 16);
-        let pockets = self.total_pockets();
-        self.max_concurrent_chunks = self.max_concurrent_chunks.clamp(1, pockets);
+    /// Зажим в жёсткие аппаратные диапазоны ТЕКУЩЕЙ машины (G6.8:
+    /// P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..=16; насыщающая арифметика —
+    /// повреждённые конфиги не переполняются). Возвращает true, если
+    /// значения изменились (диагностика переноса настроек с более
+    /// мощного компьютера).
+    pub fn clamp(&mut self) -> bool {
+        self.clamp_to(&crate::hwlimits::HardwareCapabilities::detect())
+    }
+
+    /// Зажим в диапазоны заданных характеристик (чистая функция:
+    /// тесты на подставных CPU/RAM и вызовы с уже снятыми caps).
+    pub fn clamp_to(&mut self, caps: &crate::hwlimits::HardwareCapabilities) -> bool {
+        crate::hwlimits::clamp_to_hardware(self, caps)
     }
 
     /// G6.7.1: планируемое к ЗАГРУЗКЕ число Pocket — единая семантика для
@@ -415,10 +389,19 @@ impl ParallelSettings {
 
     /// Пресет «Оптимальный» (баланс скорости, RAM и времени первого
     /// результата): 1 процесс, W = clamp(floor(logical/4), 1, 4) с
-    /// ограничением по свободной RAM (исследованное правило), C=W, T=4.
-    pub fn preset_optimal(logical_cpus: usize, precision: ModelPrecision) -> Self {
-        let mut w = (logical_cpus / 4).clamp(1, 4) as u32;
-        w = ram_limit_workers(w, available_ram_mb(), precision);
+    /// ограничением по доступной RAM (исследованное правило), C=W, T=4.
+    /// Формулы канонических таблиц G6.6/G6.7 сохранены (перенастройка
+    /// профилей под конкретные процессоры — отдельный этап); меняется
+    /// только то, что теперь W не урезается фиксированным потолком 2/4:
+    /// при достаточных ресурсах пресет применяется как есть.
+    pub fn preset_optimal_for(
+        caps: &crate::hwlimits::HardwareCapabilities,
+        precision: ModelPrecision,
+    ) -> Self {
+        let logical = caps.logical_cpus as usize;
+        let mut w = (logical / 4).clamp(1, 4) as u32;
+        w = w.min(caps.max_workers_per_process(1));
+        w = preset_ram_limit_workers(w, caps, precision);
         Self {
             profile: ParallelProfile::Optimal,
             processes: 1,
@@ -430,10 +413,19 @@ impl ParallelSettings {
 
     /// Пресет «Производительный» (приоритет скорости генерации):
     /// 1 процесс × до 4 Pocket × T=1 (W = clamp(floor(logical/2), 2, 4),
-    /// ограничен RAM).
-    pub fn preset_productive(logical_cpus: usize, precision: ModelPrecision) -> Self {
-        let mut w = (logical_cpus / 2).clamp(2, 4) as u32;
-        w = ram_limit_workers(w, available_ram_mb(), precision);
+    /// ограничен RAM и жёстким W ≤ floor(N/P)). G6.8: прежняя
+    /// несогласованность «пресет создаёт W=4, clamp урезает до W=2»
+    /// устранена — фиксируем: короткие бенчмарки M1 показали, что
+    /// W=4/T=1 не обязательно быстрее W=2/T=4, поэтому формула НЕ
+    /// пересматривается, только Ceiling снят.
+    pub fn preset_productive_for(
+        caps: &crate::hwlimits::HardwareCapabilities,
+        precision: ModelPrecision,
+    ) -> Self {
+        let logical = caps.logical_cpus as usize;
+        let mut w = (logical / 2).clamp(2, 4) as u32;
+        w = w.min(caps.max_workers_per_process(1));
+        w = preset_ram_limit_workers(w, caps, precision);
         Self {
             profile: ParallelProfile::Productive,
             processes: 1,
@@ -464,15 +456,21 @@ impl ParallelSettings {
     }
 }
 
-/// Ограничить число воркеров доступной RAM (порог на воркера + запас 1.5 ГБ
-/// для GUI/ОС; минимум 1 — конфигурация не становится пустой).
-fn ram_limit_workers(requested: u32, free_mb: Option<u64>, precision: ModelPrecision) -> u32 {
-    let Some(free) = free_mb else {
-        return requested;
-    };
-    const RESERVE_MB: u64 = 1500;
-    let per = ram_per_worker_mb(precision);
-    let fit = free.saturating_sub(RESERVE_MB) / per;
+/// Ограничить число воркеров пресета доступной RAM (прежний механизм
+/// G6.6: порог на воркера + запас; минимум 1 — конфигурация не становится
+/// пустой). Оценка на Pocket и резерв — единый источник `hwlimits`.
+/// Достоверная доступная RAM неизвестна → документированный
+/// консервативный fallback (не «неограниченная память»).
+fn preset_ram_limit_workers(
+    requested: u32,
+    caps: &crate::hwlimits::HardwareCapabilities,
+    precision: ModelPrecision,
+) -> u32 {
+    let per = crate::hwlimits::ram_per_pocket_mb(precision);
+    let available = caps
+        .available_ram_mb
+        .unwrap_or_else(|| caps.conservative_available_mb());
+    let fit = available.saturating_sub(crate::hwlimits::RAM_RESERVE_MB) / per;
     requested.min(fit.max(1) as u32)
 }
 
@@ -588,8 +586,12 @@ impl GuiSettings {
         self.workers.unwrap_or(2)
     }
 
-    /// Зажим значений в допустимые диапазоны (как Python GUI).
-    pub fn clamped(&mut self) {
+    /// Зажим значений в допустимые диапазоны (как Python GUI). Возвращает
+    /// true, если параллельная конфигурация была скорректирована под
+    /// аппаратные лимиты этого устройства (G6.8: диагностика переноса
+    /// настроек с более мощного компьютера; временное снижение доступной
+    /// RAM значения НЕ уменьшает — RAM проверяется отдельным механизмом).
+    pub fn clamped(&mut self) -> bool {
         self.temperature = self.temperature.clamp(0.05, 1.5);
         self.decode_steps = self.decode_steps.clamp(1, 8);
         // порог: зажимается числовая часть; устаревший Auto не трогаем
@@ -611,8 +613,9 @@ impl GuiSettings {
         if let Some(w) = self.workers {
             self.workers = Some(w.clamp(1, 12));
         }
-        // G6.6: жёсткие диапазоны параллельной обработки по устройствам
-        self.parallel_cpu.clamp();
+        // G6.8: аппаратные диапазоны параллельной обработки (P ≤ N,
+        // W ≤ floor(N/P), C ≤ P×W — см. hwlimits)
+        self.parallel_cpu.clamp()
     }
 
     /// G6.6: конфигурация пакетной параллельной обработки текущего
@@ -1196,9 +1199,11 @@ mod tests {
         assert!(s4.extra.contains_key("device"));
     }
 
-    /// G6.6: клампы (P/W ≤2 и всего ≤4 Pocket; F ≤ P×W; T ≤16).
+    /// G6.8: клампы по аппаратным лимитам (подставные характеристики —
+    /// детерминированно, ТЗ §11.1): C ≤ P×W; P×W ≤ N; T ≤ 16.
     #[test]
     fn parallel_clamp_limits() {
+        let caps = crate::hwlimits::HardwareCapabilities::new(8, None, None);
         let mut ps = ParallelSettings {
             profile: ParallelProfile::Custom,
             processes: 9,
@@ -1206,12 +1211,25 @@ mod tests {
             max_concurrent_chunks: 99,
             ort_threads: 32,
         };
-        ps.clamp();
-        // G6.7: общий предел P×W ≤ 4 Pocket; P/W ≤ 2
-        assert_eq!((ps.processes, ps.workers_per_process), (2, 2));
-        assert_eq!(ps.max_concurrent_chunks, 4);
+        ps.clamp_to(&caps);
+        // P ≤ 8; W ≤ floor(8/8)=1; C ≤ P×W=8; T ≤ 16
+        assert_eq!((ps.processes, ps.workers_per_process), (8, 1));
+        assert_eq!(ps.max_concurrent_chunks, 8);
         assert_eq!(ps.ort_threads, 16);
-        // F меньше P×W — легальная конфигурация, хранится как есть
+        // на мощной машине (N=64) те же 9×8 почти влезают: W ≤ floor(64/9)=7
+        let big = crate::hwlimits::HardwareCapabilities::new(64, None, None);
+        let mut ps = ParallelSettings {
+            profile: ParallelProfile::Custom,
+            processes: 9,
+            workers_per_process: 8,
+            max_concurrent_chunks: 99,
+            ort_threads: 32,
+        };
+        assert!(ps.clamp_to(&big), "скорректировано");
+        assert_eq!((ps.processes, ps.workers_per_process), (9, 7));
+        assert_eq!(ps.max_concurrent_chunks, 63, "C ≤ 9×7");
+        // C меньше P×W — легальная конфигурация, хранится как есть
+        let caps = crate::hwlimits::HardwareCapabilities::new(8, None, None);
         let mut ps = ParallelSettings {
             profile: ParallelProfile::Custom,
             processes: 2,
@@ -1219,37 +1237,65 @@ mod tests {
             max_concurrent_chunks: 2,
             ort_threads: 4,
         };
-        ps.clamp();
+        assert!(!ps.clamp_to(&caps), "значения уже допустимы");
         assert_eq!(ps.max_concurrent_chunks, 2);
         assert_eq!(ps.total_pockets(), 4);
+        // повреждённый конфиг не переполняется и не аварийно
+        let mut s = GuiSettings::default();
+        s.parallel_cpu.processes = u32::MAX;
+        assert!(s.parallel_cpu.clamp_to(&caps));
+        assert_eq!(s.parallel_cpu.processes, 8, "P зажат N=8");
+        // возврат clamped(): параллельная секция скорректирована
         let mut s = GuiSettings::default();
         s.parallel_cpu.processes = 77;
-        s.clamped();
-        assert_eq!(s.parallel_cpu.processes, 2, "P зажат pmax=2");
+        assert!(s.clamped());
+        let mut s = GuiSettings::default();
+        assert!(!s.clamped(), "дефолт уже допустим");
     }
 
-    /// G6.6: пресеты (канонические значения ТЗ §6 при 8 логических CPU и
-    /// без RAM-ограничения — RAM-адаптация проверяется отдельно через
-    /// `ram_limit_workers`-поведение при None).
+    /// G6.8: пресеты (канонические формулы G6.6/G6.7 при 8 логических CPU
+    /// и достаточной RAM — подставные характеристики). Прежняя
+    /// несогласованность «производительный W=4, clamp урезает до W=2»
+    /// устранена: W=4 допустим на 8 ядрах.
     #[test]
     fn parallel_presets_canonical_values() {
-        let logical = 8;
+        let caps = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(16 * 1024));
         let fp32 = shtorm_engine::ModelPrecision::Fp32;
-        let opt = ParallelSettings::preset_optimal(logical, fp32);
+        let opt = ParallelSettings::preset_optimal_for(&caps, fp32);
         assert_eq!(
             (opt.processes, opt.workers_per_process, opt.ort_threads),
             (1, 2, 4)
         );
         assert_eq!(opt.max_concurrent_chunks, opt.total_pockets());
         assert_eq!(opt.profile, ParallelProfile::Optimal);
-        let prod = ParallelSettings::preset_productive(logical, fp32);
+        let prod = ParallelSettings::preset_productive_for(&caps, fp32);
         assert_eq!(
             (prod.processes, prod.workers_per_process, prod.ort_threads),
             (1, 4, 1)
         );
-        // малое число CPU не даёт бессмысленных воркеров
-        let small = ParallelSettings::preset_optimal(2, fp32);
-        assert_eq!(small.workers_per_process, 1);
+        // W=4 больше НЕ урезается клампом (несогласованность ТЗ §8 снята)
+        let mut applied = prod;
+        assert!(!applied.clamp_to(&caps), "пресет применим без правок");
+        // малое число CPU не даёт бессмысленных воркеров (N=2)
+        let small = crate::hwlimits::HardwareCapabilities::new(2, None, None);
+        assert_eq!(
+            ParallelSettings::preset_optimal_for(&small, fp32).workers_per_process,
+            1
+        );
+        // N=1: жёсткий W ≤ floor(1/1)=1 даже для формулы productive
+        let tiny = crate::hwlimits::HardwareCapabilities::new(1, None, None);
+        assert_eq!(
+            ParallelSettings::preset_productive_for(&tiny, fp32).workers_per_process,
+            1
+        );
+        // RAM-адаптация пресета: доступно 3 ГБ → W ограничен до
+        // (3072−1500)/1100 = 1 (FP32)
+        let tight = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(3 * 1024));
+        let opt = ParallelSettings::preset_optimal_for(&tight, fp32);
+        assert_eq!(opt.workers_per_process, 1);
+        // INT8 легче: (3072−1500)/700 = 2
+        let opt = ParallelSettings::preset_optimal_for(&tight, shtorm_engine::ModelPrecision::Int8);
+        assert_eq!(opt.workers_per_process, 2);
         // detect_profile по каноническим таблицам
         assert_eq!(
             ParallelSettings::default().detect_profile(),

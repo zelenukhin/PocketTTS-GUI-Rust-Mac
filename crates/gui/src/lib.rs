@@ -5,6 +5,7 @@ pub mod app;
 pub mod batch;
 pub mod chunkpipe;
 pub mod cli;
+pub mod hwlimits;
 pub mod hybrid;
 pub mod ipc;
 pub mod job;
