@@ -103,16 +103,18 @@ macOS-кода удалена (198ac30). Оперативное состояни
   характеристикам через `hwlimits`, пресеты `preset_*_for(caps)`),
   `hwlimits.rs` (G6.8: ЕДИНАЯ модель аппаратных ограничений P/W/C/T —
   `HardwareCapabilities::detect`/`detect_fresh` (N = available_parallelism;
-  macOS RAM — консервативная модель G6.8-FIX: sysctl hw.memsize +
-  host_statistics64/HOST_VM_INFO64, `free` + ТОЛЬКО file-backed часть
-  inactive (`min(inactive, external)`); purgeable/speculative НЕ
-  складываются (двойной учёт), anonymous inactive не обещается, guard по
-  pressure/swap; Windows — GlobalMemoryStatusEx), кэш статики и RAM
-  ~1.5 с, чистые клампы/инварианты P ≤ N, W ≤ floor(N/P), C ≤ P×W,
-  T ≤ 16, оценки RAM 1100/700 МиБ на Pocket + резерв 1500 МиБ,
-  `ram_admission` (жёсткий допуск запуска, fallback min(total/2, 4096)),
-  диагностика SHTORM_GUI_RAM_ASSUME_MB (production), инъекция caps для
-  тестов; docs/PARALLEL_LIMITS.md), `app.rs` (форма, валидация, прогресс/Стоп/статусы,
+  macOS RAM — bounded-эвристика G6.8-FIX/B1: sysctl hw.memsize +
+  host_statistics64/HOST_VM_INFO64; верхняя граница file-backed inactive
+  `U=min(inactive, external)` (НЕ фактическое пересечение; есть и
+  доказуемая нижняя L), кредит `U/2` (Normal) / `U/4` (Warning) / 0
+  (Critical/Unknown), swap НЕ кредитуется; purgeable/speculative не
+  складываются; `guaranteed_mb`=free; Windows — GlobalMemoryStatusEx),
+  кэш статики и RAM ~1.5 с, чистые клампы/инварианты P ≤ N, W ≤ floor(N/P),
+  C ≤ P×W, T ≤ 16, протокольный MAX_IPC_WORKERS=256 входит в W-диапазоны,
+  оценки RAM 1100/700 МиБ на Pocket + резерв 1500 МиБ, `ram_admission`
+  (жёсткий допуск запуска, fallback min(total/2, 4096)),
+  SHTORM_GUI_RAM_ASSUME_MB (production), thread-local инъекция caps и
+  with_real_measurement для тестов; docs/PARALLEL_LIMITS.md), `app.rs` (форма, валидация, прогресс/Стоп/статусы,
   G6.4 — верхняя панель + центральная прокручиваемая форма в жёстком
   слоте content_w (≤1160) + закреплённые кнопки/статус/прогресс и журнал
   с собственной прокруткой и регулируемой высотой; 2 колонки при ширине

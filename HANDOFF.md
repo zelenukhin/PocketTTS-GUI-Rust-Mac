@@ -18,24 +18,27 @@ Untracked-артефакты (в Git не добавлять): `.zcode/`, `logs/
 
 **Состояние (2026-11-28, G6.8-FIX, контрольная точка B).** `cargo fmt`
 чист; `cargo clippy --all-targets` — 0 предупреждений; `cargo test
---workspace` — **355 прошли / 0 упали** (debug и release; 21 ignored —
+--workspace` — **357 прошли / 0 упали** (debug и release; 21 ignored —
 тяжёлые real/fake-батареи; 6 полных прогонов подряд без падений).
-Реальный production-паритет INT8 подтверждён побайтово
-(P1W2C1/P1W2C2/P1W2C4/P2W1C2: 734 924 байта, SHA `ec371975…`); R1
-(char_rules, P>1) — GREEN: P1/P2 428 924 байта, SHA `885a2ecf…`;
-FP32-паритет 2 Pocket (3.6 ГиБ) и тяжёлая матрица M1 в этой сессии
-пропущены RAM-допуском (доступно 2.5–3.5 ГиБ, pressure warning) — честный
-пробел, см. `docs/G68_FIX_REPORT.md`. CLI smoke — SHA `49a8ad38…`
+Исторический production-паритет INT8 (модель допуска v2) подтверждён
+побайтово на 3 валидных конфигурациях (734 924 байта, SHA `ec371975…`);
+R1 (char_rules) — GREEN (428 924 байта, SHA `885a2ecf…`). После recheck
+B1 (модель v3, swap не кредитуется) реальные parity/R1/FP32-кейсы на
+загруженной машине честно SKIP: покрытие 0/7, 0/5, 0/7 (оценка 0.7–1.0
+ГиБ при требуемых 2.1–5.8); матрица M1 — все отказы. Подробности —
+`docs/G68_FIX_REPORT.md`. CLI smoke — SHA `49a8ad38…`
 (эталон, семантика синтеза не менялась). Все findings review закрыты,
 кроме R7 (DEFER до G6.10). **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
 допустимые диапазоны определяются реальными характеристиками компьютера
 (P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..16; N — логические ядра ОС);
-на macOS работает КОНСЕРВАТИВНАЯ оценка доступной RAM (G6.8-FIX:
-host_statistics64 — free + только file-backed inactive + anonymous
-inactive в пределах свободного swap; purgeable/speculative не
-складываются; pressure/swap-guard; fallback min(total/2, 4096)) и жёсткий
-RAM-допуск перед запуском (planned_pockets × 1100/700 МиБ + резерв
-1500 МиБ ≤ доступной; отказ — с числами, настройки не подменяются).
+на macOS работает bounded-эвристика доступной RAM (G6.8-FIX/B1:
+host_statistics64 — free + U/2 (Normal) или U/4 (Warning) от ВЕРХНЕЙ
+границы file-backed inactive U=min(inactive,external), 0 при
+Critical/Unknown; swap НЕ кредитуется; purgeable/speculative не
+складываются; доказанная нижняя граница L документирована, но не
+обещается; fallback min(total/2, 4096)) и жёсткий RAM-допуск перед
+запуском (planned_pockets × 1100/700 МиБ + резерв 1500 МиБ ≤ оценки;
+отказ — с числами и «гарантированно свободно», настройки не подменяются).
 Историческая матрица M1 (старая формула, Fast FP32): P1W2C2T4,
 P3W1C3T2, P4W1C4T2, P2W1C2T2, включая мультипроцесс — сохранена в
 `docs/PARALLEL_LIMITS.md` §8.3 с пометкой. Под новой моделью в этой
@@ -64,7 +67,7 @@ fast/slow, WAV/MP3/Opus, P>1 с реальными дочерними, отме�
 ```bash
 cd /Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac
 git log --oneline -3 && git status --short
-cargo test --workspace          # ожидается «355 passed; 0 failed; 21 ignored»
+cargo test --workspace          # ожидается «357 passed; 0 failed; 21 ignored»
                                 # (суммарно по всем целям)
 printf 'Съешь же ещё этих мягких французских булок, да выпей чаю. Синтез речи работает.' > /tmp/pockettts_smoke.txt
 export ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib"
@@ -201,7 +204,23 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     мелкие дефекты диспетчера. R7 (профили) — DEFER до G6.10.
     Отчёт: `docs/G68_FIX_REPORT.md`; коммиты `70d95df..0874db6`.
     PR не слит; G6.9/G6.10 не начинались.
-12. **G6.8 Review (2026-11-28) — контрольная точка A (PR #1).**
+12. **G6.8-FIX recheck B1/B2 (2026-11-28) — checkpoint B recheck (PR #1).**
+    B1: RAM-модель переписана — `min(inactive, external)` больше не
+    выдаётся за пересечение (это верхняя граница U); добавлена
+    доказуемая нижняя граница L (часто 0, для допуска не используется);
+    допуск — bounded-эвристика free+U/2 (Normal) / free+U/4 (Warning) /
+    free (Critical/Unknown); swap-кредит удалён; `guaranteed_mb`=free в
+    GUI/отказе; контрпример с одинаковыми агрегатами и разным
+    распределением + тесты pressure/swap/fallback. B2: parity-кейсы
+    валидируются (C≤P×W) и не меняются при подготовке; покрытие требует
+    P1 И P>1; фактические Pocket (`pool_loads`); свежий detect_fresh на
+    каждый кейс через `with_real_measurement` (без замороженного снимка
+    и env) — также R1 и M1. R11: MAX_IPC_WORKERS=256 — единый источник,
+    входит в W-диапазоны GUI. shutdown_all: ошибка kill/wait ≠ reap,
+    bounded join, остаточная граница документирована. Коммиты
+    `35655f6`, `ea17546`, `9f28d7c`. Реальные parity-кейсы под v3 —
+    SKIP по RAM (0/7, 0/5, 0/7); 357 passed / 0 failed.
+13. **G6.8 Review (2026-11-28) — контрольная точка A (PR #1).**
     Baseline `4cf5b5d`, PR-head `3c8a5d1` (+ review-тесты `0e6dd84`);
     независимый аудит — **`docs/G68_REVIEW.md`**. Production-код в review
     не менялся. Ключевые findings: R1 High — каталог P>1 теряет

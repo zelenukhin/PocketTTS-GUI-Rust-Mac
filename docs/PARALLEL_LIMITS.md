@@ -91,28 +91,34 @@ RAM-ограничение) — потолок W=4 этих формул НЕ п
   P>1 (M1: P2W2 RSS 3717 МБ ≤ 4×1100; сложение с per-Pocket завышало бы).
 - Требуется: `planned_pockets × per_pocket + RAM_RESERVE`; допуск:
   `required ≤ available` — **жёсткое** условие запуска.
-- macOS-модель доступной памяти (G6.8-FIX, R2/R3; первичные источники —
-  SDK `mach/vm_statistics.h`, XNU `osfmk/vm/vm_resident.c`):
-  - `free_count` — доступно немедленно; speculative УЖЕ входит в
-    free_count и не складывается повторно;
-  - `inactive` учитывается file-backed частью
-    `min(inactive_count, external_page_count)` — такие страницы
-    вытесняются без записи в swap; anonymous-часть inactive — только в
-    пределах СВОБОДНОГО swap (`vm.swapusage.xsu_avail`); рост swap сверх
-    текущего не предполагается, поэтому больше, чем поместится, не
-    обещается;
-  - `purgeable_count` НЕ добавляется: это счётчик резидентных
-    volatile-purgeable страниц, уже входящих в active/inactive; прежняя
-    формула `free+inactive+purgeable` дважды считала purgeable-inactive и
-    добавляла purgeable-active (R2);
-  - давление (`kern.memorystatus_vm_pressure_level`): Normal/Warning —
-    reclaim разрешён (при исчерпанном swap anonymous-кредит сам становится
-    нулём); Critical и неизвестное давление (отказ API) — только free;
-  - compressor-страницы чужих процессов доступными не считаются; wired —
-    не свободно; unified memory отражена через mach-статистику;
-  - send-right host-порта освобождается (`mach_port_deallocate`).
-  Оценка — НЕ гарантия отсутствия OOM (конкурентное потребление между
-  выборкой и загрузкой; резерв покрывает остаточную погрешность).
+- macOS-модель доступной памяти (G6.8-FIX + recheck B1, R2/R3;
+  первичные источники — SDK `mach/vm_statistics.h`, XNU
+  `osfmk/vm/vm_resident.c`, `vm_swap.c`):
+  - `free_count` — ГАРАНТИРОВАННО доступно немедленно; speculative уже
+    входит в него (SDK), повторно не складывается;
+  - разбиения очереди inactive по типам страниц SDK/XNU не отдаёт.
+    ВЕРХНЯЯ граница file-backed inactive `U = min(inactive, external)` —
+    это НЕ фактическое пересечение (при inactive=external=5000 и всех
+    external в active, всех inactive anonymous пересечение = 0).
+    ДОКАЗУЕМАЯ нижняя граница
+    `L = max(inactive − internal, external − (active + wire + speculative))`
+    на загруженной машине часто 0 — для допуска не используется;
+  - допуск — явно ограниченная distribution-blind эвристика:
+    `free + U/2` (Normal), `free + U/4` (Warning), `free`
+    (Critical/Unknown — отказ API). Максимальная переоценка = кредит
+    (≤U/2 или ≤U/4), dirty file-backed могут требовать writeback; резерв
+    1500 МиБ НЕ является доказательством покрытия ошибки;
+  - `purgeable_count` НЕ добавляется: резидентные volatile-purgeable
+    страницы уже входят в active/inactive (R2: прежняя формула считала
+    их дважды и добавляла active-purgeable); `compressor_page_count`
+    занят чужими данными;
+  - **swap НЕ кредитуется** (recheck B1): свободный swap — не свободная
+    физическая RAM; выгрузка требует I/O и времени. `vm.swapusage`
+    снимается для диагностики/guard-а, в сумму не входит;
+  - давление `kern.memorystatus_vm_pressure_level`: Normal — U/2,
+    Warning — U/4, Critical/Unknown (отказ API) — только free;
+  - `RamAdmission.guaranteed_mb` = `free_count`; GUI и сообщение отказа
+    показывают «оценка» и «гарантированно свободно» раздельно.
 - Доступная RAM подвижна: снимается при отображении GUI и **повторно
   непосредственно перед запуском** (execute_job/execute_batch). При
   нехватке задание не стартует; сообщение называет требуемый и доступный
@@ -318,9 +324,12 @@ P2W2C4T2, P4W1C4T2, P4W2C8T1, P1W8C8T1, P8W1C8T1. Доступная RAM на
 - **8+ Pocket FP32 на 16-ГБ M1 под нагрузкой не помещаются** — отказ
   корректен; для INT8 оценка ниже (700 МБ/Pocket), решение принимает
   пользователь.
-- Оценка RAM приближённая (G6.8-FIX): file-backed inactive учитывается
-  полностью, anonymous inactive — только в пределах свободного swap;
-  оценка консервативнее прежней. Резерв 1500 МБ покрывает остаточную
+- Оценка RAM (recheck B1) — эвристика: true file-backed inactive лежит в
+  [L, U], кредит = U/2 (Normal) или U/4 (Warning); swap не кредитуется.
+  Возможны и ложный отказ (inactive в основном anonymous/dirty), и
+  ложный допуск (file-backed больше кредита); максимальная переоценка =
+  кредит, резерв — не доказательство. На машине под давлением допуск
+  может отказать даже 1 Pocket FP32 — это честный отказ. Резерв 1500 МБ покрывает остаточную
   погрешность, но гарантии против OOM нет. На машине под давлением
   (swap занят, pressure warning) допуск может отказать даже 1 Pocket
   FP32 — это честный отказ, а не дефект.
