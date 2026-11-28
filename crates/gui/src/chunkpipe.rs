@@ -230,8 +230,7 @@ pub fn run_chunk_pipeline(d: &ChunkPipeDriver) -> Result<ChunkPipeOutcome> {
                     test: d.params.test.get(ci).cloned().unwrap_or_default(),
                 };
                 if let Err(e) = send_cmd(&sp.writer, &init) {
-                    let _ = sp.child.kill();
-                    let _ = sp.child.wait();
+                    kill_and_reap(&mut sp.child, d, ci);
                     init_failure = Some(format!("процесс {ci}: init не доставлен: {e:#}"));
                     break;
                 }
@@ -311,8 +310,7 @@ pub fn run_chunk_pipeline(d: &ChunkPipeDriver) -> Result<ChunkPipeOutcome> {
                         "ВНИМАНИЕ: процесс {ci}: startup timeout — процесс завершается"
                     )));
                     if let Some(Some(p)) = procs.get_mut(ci) {
-                        let _ = p.child.kill();
-                        let _ = p.child.wait();
+                        kill_and_reap(&mut p.child, d, ci);
                     }
                     child_alive[ci] = false;
                     mark_child_dead(ci, &mut workers, &mut child_alive);
@@ -514,6 +512,69 @@ fn mark_child_dead(ci: usize, workers: &mut [WState], child_alive: &mut [bool]) 
     }
 }
 
+/// Ограниченное ожидание выхода ПОСЛЕ kill: только `try_wait` polling,
+/// никакого блокирующего `Child::wait()`. Возвращает статус, если выход
+/// подтверждён; None — за timeout (процесс может быть unkillable/D-state).
+fn poll_exit(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Kill своего Child и ограниченно дождаться выхода (не блокирующий wait).
+/// false — завершение НЕ подтверждено (не считать reaped).
+fn kill_and_reap(child: &mut std::process::Child, d: &ChunkPipeDriver, ci: usize) -> bool {
+    if let Ok(Some(_)) = child.try_wait() {
+        return true; // уже вышел — reap не нужен
+    }
+    if let Err(e) = child.kill() {
+        (d.emit)(JobEvent::Log(format!(
+            "ВНИМАНИЕ: процесс {ci}: kill не удался: {e}"
+        )));
+    }
+    match poll_exit(child, Duration::from_secs(2)) {
+        Some(_) => true,
+        None => {
+            (d.emit)(JobEvent::Log(format!(
+                "ВНИМАНИЕ: процесс {ci} не подтверждён завершённым за 2 с после kill —                  остаётся вне гарантии «осиротевших нет»"
+            )));
+            false
+        }
+    }
+}
+
+/// Ограниченный join reader-потока: не блокируем задание бесконечно.
+/// false — поток не завершился за timeout и отсоединён (лог у вызывающего).
+fn join_bounded_detached(h: &mut Option<std::thread::JoinHandle<()>>, timeout: Duration) -> bool {
+    let Some(handle) = h.as_ref() else {
+        return true;
+    };
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(h) = h.take() {
+        let _ = h.join();
+    }
+    true
+}
+
 /// Послать Shutdown живым детям, дождаться выхода (убить свой PID по
 /// таймауту — осиротевших процессов не остаётся; KILL_ON_JOB_CLOSE —
 /// страховка на случай гибели GUI). R21: wait/reap выполняется для ВСЕХ
@@ -550,23 +611,9 @@ fn shutdown_all(
                             "ВНИМАНИЕ: дочерний процесс {ci} не завершился — завершается \
                              принудительно"
                         )));
-                        if let Err(e) = p.child.kill() {
-                            (d.emit)(JobEvent::Log(format!(
-                                "ВНИМАНИЕ: процесс {ci}: kill не удался: {e} — завершение \
-                                 не подтверждено"
-                            )));
-                        }
-                        match p.child.wait() {
-                            Ok(_) => {
-                                finished[ci] = true;
-                                child_alive[ci] = false;
-                            }
-                            Err(e) => {
-                                (d.emit)(JobEvent::Log(format!(
-                                    "ВНИМАНИЕ: процесс {ci} не дождан после kill: {e} — \
-                                     остаётся вне гарантии «осиротевших нет»"
-                                )));
-                            }
+                        if kill_and_reap(&mut p.child, d, ci) {
+                            finished[ci] = true;
+                            child_alive[ci] = false;
                         }
                     } else {
                         pending = true;
@@ -579,18 +626,9 @@ fn shutdown_all(
                     (d.emit)(JobEvent::Log(format!(
                         "ВНИМАНИЕ: процесс {ci}: try_wait: {e} — состояние неизвестно"
                     )));
-                    let _ = p.child.kill();
-                    match p.child.wait() {
-                        Ok(_) => {
-                            finished[ci] = true;
-                            child_alive[ci] = false;
-                        }
-                        Err(e2) => {
-                            (d.emit)(JobEvent::Log(format!(
-                                "ВНИМАНИЕ: процесс {ci} не дождан: {e2} — остаётся вне \
-                                 гарантии «осиротевших нет»"
-                            )));
-                        }
+                    if kill_and_reap(&mut p.child, d, ci) {
+                        finished[ci] = true;
+                        child_alive[ci] = false;
                     }
                 }
             }
@@ -607,15 +645,12 @@ fn shutdown_all(
     // выходят за гарантию; это явно логируется выше.
     for (ci, p) in procs.iter_mut().enumerate() {
         let Some(p) = p else { continue };
-        if let Some(h) = p.fwd.take() {
-            if finished[ci] {
-                let _ = h.join();
-            } else {
-                (d.emit)(JobEvent::Log(format!(
-                    "ВНИМАНИЕ: процесс {ci}: reader-поток отсоединён (завершение не подтверждено)"
-                )));
-                drop(h);
-            }
+        let mut fwd = p.fwd.take();
+        if fwd.is_some() && !join_bounded_detached(&mut fwd, Duration::from_secs(2)) {
+            (d.emit)(JobEvent::Log(format!(
+                "ВНИМАНИЕ: процесс {ci}: reader-поток не завершился за 2 с — отсоединён"
+            )));
+            drop(fwd);
         }
     }
     finished.iter().filter(|f| **f).count()
@@ -790,8 +825,7 @@ fn run_one_file(
                          завершается"
                     )));
                     if let Some(Some(p)) = procs.get_mut(w_ci) {
-                        let _ = p.child.kill();
-                        let _ = p.child.wait();
+                        kill_and_reap(&mut p.child, d, w_ci);
                     }
                     child_alive[w_ci] = false;
                     mark_child_dead(w_ci, workers, child_alive);
@@ -1046,8 +1080,7 @@ fn run_one_file(
                     d.watchdog
                 )));
                 if let Some(Some(p)) = procs.get_mut(ci) {
-                    let _ = p.child.kill();
-                    let _ = p.child.wait();
+                    kill_and_reap(&mut p.child, d, ci);
                 }
                 child_alive[ci] = false;
                 mark_child_dead(ci, workers, child_alive);
@@ -1809,6 +1842,38 @@ mod tests {
             "существующий файл не заменён (G5.1)"
         );
         assert_eq!(outcome.children_reaped, outcome.children_spawned);
+    }
+
+    /// B-final: ожидание выхода ограничено polling-ом try_wait — не
+    /// блокирующим Child::wait(); после kill процесс подтверждается.
+    #[test]
+    #[cfg(unix)]
+    fn poll_exit_is_bounded_and_reaps() {
+        // живой процесс: без kill за 60 мс выхода нет — функция возвращает
+        // None, не блокируясь
+        let mut alive = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        let t0 = Instant::now();
+        assert!(
+            poll_exit(&mut alive, Duration::from_millis(60)).is_none(),
+            "без завершения — None"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "без блокировки");
+        // kill + ограниченный polling подтверждает выход (SIGKILL)
+        let _ = alive.kill();
+        assert!(
+            poll_exit(&mut alive, Duration::from_secs(5)).is_some(),
+            "после kill выход подтверждён"
+        );
+        // уже вышедший процесс (код 7) подтверждается без kill
+        let mut exited = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .expect("sh");
+        let st = poll_exit(&mut exited, Duration::from_secs(5)).expect("выход");
+        assert_eq!(st.code(), Some(7));
     }
 
     /// G6.8-FIX R23: отмена ДО старта не спавнит процессы и не грузит

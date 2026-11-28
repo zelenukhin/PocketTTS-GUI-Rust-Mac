@@ -90,9 +90,10 @@ pub struct HardwareCapabilities {
     /// вызовы должны применять `conservative_available_mb`). Это
     /// ЭВРИСТИКА (см. `estimate_available_mb_pure`), не гарантия.
     pub available_ram_mb: Option<u64>,
-    /// Гарантированно свободная часть оценки (`free_count`), МиБ — только
-    /// для честной диагностики; None — API не дал раздельных данных.
-    pub guaranteed_ram_mb: Option<u64>,
+    /// `free_count` НА МОМЕНТ ЗАМЕРА, МиБ — только диагностика «сколько
+    /// было свободно тогда»; НЕ гарантия будущего выделения. None — замер
+    /// не выполнялся (synthetic override/подставные caps/fallback).
+    pub free_at_measurement_mb: Option<u64>,
 }
 
 impl HardwareCapabilities {
@@ -123,19 +124,19 @@ impl HardwareCapabilities {
                 total_ram_mb: total_ram_mb(),
                 available_ram_mb: Some(assumed),
                 // Подмена — синтетическая оценка; гарантированной части нет.
-                guaranteed_ram_mb: None,
+                free_at_measurement_mb: None,
             };
             if caps.total_ram_mb.is_none_or(|t| t < assumed) {
                 caps.total_ram_mb = Some(assumed);
             }
             return caps;
         }
-        let (available, guaranteed) = available_ram_mb_cached(fresh);
+        let (available, free_at_measurement) = available_ram_mb_cached(fresh);
         Self {
             logical_cpus: logical_cpus(),
             total_ram_mb: total_ram_mb(),
             available_ram_mb: available,
-            guaranteed_ram_mb: guaranteed,
+            free_at_measurement_mb: free_at_measurement,
         }
     }
 
@@ -153,12 +154,12 @@ impl HardwareCapabilities {
         // ведут себя как production (кэш TTL / свежий замер). Устанавливается
         // thread-local guard-ом, не process-global env.
         if real_measurement_enabled() {
-            let (available, guaranteed) = available_ram_mb_cached(fresh);
+            let (available, free_at_measurement) = available_ram_mb_cached(fresh);
             return Self {
                 logical_cpus: logical_cpus(),
                 total_ram_mb: total_ram_mb(),
                 available_ram_mb: available,
-                guaranteed_ram_mb: guaranteed,
+                free_at_measurement_mb: free_at_measurement,
             };
         }
         let _ = fresh; // детерминированные значения — кэш не нужен
@@ -166,7 +167,8 @@ impl HardwareCapabilities {
             logical_cpus: TEST_DEFAULT_LOGICAL_CPUS,
             total_ram_mb: Some(TEST_DEFAULT_RAM_MB),
             available_ram_mb: Some(TEST_DEFAULT_RAM_MB),
-            guaranteed_ram_mb: Some(TEST_DEFAULT_RAM_MB),
+            // Тестовые константы — не замер: свободная часть неизвестна.
+            free_at_measurement_mb: None,
         }
     }
 
@@ -181,9 +183,9 @@ impl HardwareCapabilities {
             logical_cpus,
             total_ram_mb,
             available_ram_mb,
-            // Для подставных caps раздельных данных нет: «гарантированная»
-            // часть равна переданной оценке (никаких выдуманных значений).
-            guaranteed_ram_mb: available_ram_mb,
+            // Для подставных caps замера не было: свободная часть неизвестна
+            // (никаких выдуманных «гарантированных» чисел).
+            free_at_measurement_mb: None,
         }
     }
 
@@ -461,7 +463,7 @@ fn file_inactive_credit_pages(s: &MemorySnapshot) -> u64 {
 /// 3) anonymous inactive НЕ кредитуется: swap — не свободная физическая
 ///    RAM; выгрузка требует I/O и времени, а свободный swap ничего не
 ///    говорит об устойчивой пропускной способности. `vm.swapusage`
-///    снимается для диагностики и guard-а, но в сумму не входит;
+///    снимается ТОЛЬКО для диагностики (в сумме и guard-е не участвует);
 /// 4) `purgeable_count` не добавляется (резидентные страницы уже в
 ///    active/inactive — прежняя формула считала их дважды, R2);
 /// 5) давление: Normal — кредит upper/2; Warning — upper/4; Critical и
@@ -480,9 +482,9 @@ pub fn estimate_available_mb_pure(s: &MemorySnapshot) -> u64 {
     free.saturating_add(to_mb(file_inactive_credit_pages(s)))
 }
 
-/// Гарантированно доступная часть оценки: только `free_count`. Не зависит
-/// от эвристики и давления (для честной диагностики в GUI/отказе).
-pub fn guaranteed_available_mb(s: &MemorySnapshot) -> u64 {
+/// `free_count` на момент замера, МиБ — только диагностика (не гарантия
+/// будущего выделения, не admission).
+pub fn free_at_measurement_mb(s: &MemorySnapshot) -> u64 {
     s.free_pages
         .saturating_mul(s.page_size)
         .saturating_div(1024 * 1024)
@@ -495,7 +497,7 @@ fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
     match memory_snapshot() {
         Some(s) => (
             Some(estimate_available_mb_pure(&s)),
-            Some(guaranteed_available_mb(&s)),
+            Some(free_at_measurement_mb(&s)),
         ),
         None => (None, None),
     }
@@ -746,8 +748,9 @@ pub fn estimate_ram_required_mb(cfg: &ParallelSettings, precision: ModelPrecisio
 /// Итог проверки RAM конфигурации (ТЗ §5.4–5.5, B1). Жёсткое условие
 /// допуска: `required ≤ available`, где required включает резерв
 /// (GUI/ОС/звукокодирование), а available — ЭВРИСТИЧЕСКАЯ оценка (см.
-/// `estimate_available_mb_pure`); `guaranteed_mb` — доказанно свободная
-/// часть (`free_count`). Оценка не является гарантией отсутствия OOM,
+/// `estimate_available_mb_pure`); `free_at_measurement_mb` — `free_count`
+/// на момент замера (диагностика, НЕ гарантия будущего выделения; None,
+/// если замера не было). Оценка не является гарантией отсутствия OOM;
 /// резерв не является доказательством покрытия ошибки эвристики; перед
 /// запуском выполняется свежий замер.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -758,9 +761,9 @@ pub struct RamAdmission {
     pub required_mb: u64,
     /// Эвристическая оценка доступной RAM, МиБ.
     pub available_mb: u64,
-    /// Гарантированно свободная часть (`free_count`), МиБ; для подставных
-    /// caps без раздельных данных равна `available_mb`.
-    pub guaranteed_mb: u64,
+    /// `free_count` на момент замера, МиБ — диагностика, не гарантия;
+    /// None — замера не было (fallback/подмена/synthetic caps).
+    pub free_at_measurement_mb: Option<u64>,
     /// true — доступная RAM получена системным API; false — консервативный
     /// fallback (в GUI отображается пояснением, запуску не мешает).
     pub measured: bool,
@@ -773,40 +776,42 @@ pub fn ram_admission(
     precision: ModelPrecision,
 ) -> RamAdmission {
     let required = estimate_ram_required_mb(cfg, precision).saturating_add(RAM_RESERVE_MB);
-    let (available, guaranteed, measured) = match caps.available_ram_mb {
-        Some(v) => (v, caps.guaranteed_ram_mb.unwrap_or(v).min(v), true),
+    let (available, free_at_measurement, measured) = match caps.available_ram_mb {
+        // Admission не меняется: free-часть — только диагностика.
+        Some(v) => (v, caps.free_at_measurement_mb.map(|f| f.min(v)), true),
         None => {
-            // Fallback: раздельных данных нет — «гарантированная» часть
-            // равна консервативной оценке (не выдумываем больше).
-            let f = caps.conservative_available_mb();
-            (f, f, false)
+            // Fallback: замера не было — свободная часть НЕИЗВЕСТНА
+            // (не выдаём fallback за «гарантированно свободно»).
+            (caps.conservative_available_mb(), None, false)
         }
     };
     RamAdmission {
         fits: available >= required,
         required_mb: required,
         available_mb: available,
-        guaranteed_mb: guaranteed,
+        free_at_measurement_mb: free_at_measurement,
         measured,
     }
 }
 
 impl RamAdmission {
-    /// Строка для информационной строки GUI (краткая оценка с честным
-    /// разделением «эвристика» / «гарантированно свободно»).
+    /// Строка для информационной строки GUI: «оценка» и «свободно на момент
+    /// замера» раздельно; при отсутствии замера свободная часть НЕ
+    /// показывается числом.
     pub fn short_line(&self) -> String {
         let avail = format_gb(self.available_mb);
-        let guaranteed = format_gb(self.guaranteed_mb);
-        if self.measured {
-            format!(
-                "RAM ≈ {avail} (оценка; гарантированно свободно {guaranteed}) · требуется ≈ {}",
-                format_gb(self.required_mb)
-            )
-        } else {
-            format!(
-                "RAM ≈ {avail} (консервативная оценка, системный API не ответил;                  гарантированно свободно {guaranteed}) · требуется ≈ {}",
-                format_gb(self.required_mb)
-            )
+        let required = format_gb(self.required_mb);
+        match (self.measured, self.free_at_measurement_mb) {
+            (true, Some(free)) => format!(
+                "RAM ≈ {avail} (оценка; свободно на момент замера {}) · требуется ≈ {required}",
+                format_gb(free)
+            ),
+            (true, None) => format!(
+                "RAM ≈ {avail} (оценка; свободная часть не измерялась) · требуется ≈ {required}"
+            ),
+            (false, _) => format!(
+                "RAM ≈ {avail} (консервативная оценка, системный API не ответил; свободная часть неизвестна) · требуется ≈ {required}"
+            ),
         }
     }
 
@@ -815,7 +820,7 @@ impl RamAdmission {
     pub fn refusal_message(&self, cfg: &ParallelSettings, precision: ModelPrecision) -> String {
         let per = ram_per_pocket_mb(precision);
         let loaded = cfg.planned_pockets();
-        format!(
+        let base = format!(
             "Недостаточно оперативной памяти для этой конфигурации: требуется \
              ≈ {} ({} загружаемых Pocket × {} МиБ + резерв {} МиБ), доступно ≈ {}. \
              Уменьшите количество экземпляров Pocket (сейчас P×W = {}, загружаться \
@@ -829,10 +834,19 @@ impl RamAdmission {
             cfg.total_pockets(),
             loaded,
             RAM_PER_POCKET_INT8_MB,
-        ) + &format!(
-            ". Оценка доступной RAM — консервативная эвристика (гарантированно свободно              ≈ {}); резерв не является доказательством покрытия ошибки оценки",
-            format_gb(self.guaranteed_mb)
-        )
+        );
+        let tail = match self.free_at_measurement_mb {
+            Some(free) => format!(
+                ". Оценка доступной RAM — консервативная эвристика; свободно на момент \
+                 замера ≈ {} — это не гарантия будущего выделения, резерв не является \
+                 доказательством покрытия ошибки оценки",
+                format_gb(free)
+            ),
+            None => ". Оценка доступной RAM — консервативная эвристика; свободная часть \
+                     не измерялась, резерв не является доказательством покрытия ошибки оценки"
+                .to_string(),
+        };
+        base + &tail
     }
 }
 
@@ -1201,8 +1215,18 @@ mod tests {
         assert!(!adm.measured);
         assert_eq!(adm.available_mb, RAM_ASSUMED_AVAILABLE_MB);
         assert_eq!(
-            adm.guaranteed_mb, adm.available_mb,
-            "fallback: раздельных данных нет — гарантированная часть равна оценке"
+            adm.free_at_measurement_mb, None,
+            "fallback: замера не было — свободная часть НЕИЗВЕСТНА (не выдаём оценку за неё)"
+        );
+        assert!(
+            adm.short_line().contains("свободная часть неизвестна"),
+            "fallback явно помечен: {}",
+            adm.short_line()
+        );
+        assert!(
+            !adm.short_line().contains("свободно на момент замера"),
+            "никакого ложного числа свободной части: {}",
+            adm.short_line()
         );
         assert!(adm.fits, "2×1100+1500=3700 ≤ 4096");
         // невлезающая конфигурация отказывается и на fallback-оценке
@@ -1362,8 +1386,8 @@ mod tests {
         s.swap_avail_mb = 4096;
         assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(1000));
         // гарантированная часть — только free и не зависит от эвристики
-        assert_eq!(guaranteed_available_mb(&s), mb(1000));
-        assert!(guaranteed_available_mb(&s) <= estimate_available_mb_pure(&s));
+        assert_eq!(free_at_measurement_mb(&s), mb(1000));
+        assert!(free_at_measurement_mb(&s) <= estimate_available_mb_pure(&s));
     }
 
     /// Сообщения: требуемый/доступный объём и рекомендация присутствуют.
@@ -1387,15 +1411,32 @@ mod tests {
             "эвристика названа честно: {}",
             adm.short_line()
         );
+        // Подставные caps (new) замера не делали: свободная часть НЕ
+        // показывается числом — иначе GUI соврал бы про «свободно».
         assert!(
-            adm.short_line().contains("гарантированно свободно"),
-            "гарантированная часть показана: {}",
+            adm.short_line().contains("свободная часть не измерялась"),
+            "нет ложного числа свободной части: {}",
             adm.short_line()
         );
         assert!(
-            msg.contains("эвристика") && msg.contains("гарантированно свободно"),
+            !adm.short_line().contains("свободно на момент замера"),
+            "{}",
+            adm.short_line()
+        );
+        assert!(
+            msg.contains("эвристика") && msg.contains("свободная часть не измерялась"),
             "отказ не выдаёт оценку за гарантию: {msg}"
         );
+        // Реальный замер: free_count называется «на момент замера», не
+        // «гарантированно свободно».
+        let mut measured = HardwareCapabilities::new(8, Some(16 * 1024), Some(4 * 1024));
+        measured.free_at_measurement_mb = Some(1024);
+        let adm = ram_admission(&cfg, &measured, FP32);
+        assert!(adm.short_line().contains("свободно на момент замера"));
+        assert!(adm
+            .refusal_message(&cfg, FP32)
+            .contains("не гарантия будущего выделения"));
+        assert!(!adm.short_line().contains("гарантированно свободно"));
         // fallback-оценка явно помечена
         let nothing = HardwareCapabilities::new(8, None, None);
         let adm = ram_admission(&ps(1, 1, 1, 4), &nothing, FP32);
@@ -1429,11 +1470,14 @@ mod tests {
     fn platform_memory_measurement_is_sane() {
         assert!(logical_cpus() >= 1, "N от ОС");
         let total = total_ram_mb().expect("hw.memsize доступен на macOS");
-        let (avail, guaranteed) = measure_memory_mb();
+        let (avail, free_at_measurement) = measure_memory_mb();
         let avail = avail.expect("host_statistics64 доступен");
-        let guaranteed = guaranteed.expect("free_count доступен");
+        let free_at_measurement = free_at_measurement.expect("free_count доступен");
         assert!(avail <= total, "доступная ≤ установленной");
-        assert!(guaranteed <= avail, "гарантированная часть ≤ оценки");
+        assert!(
+            free_at_measurement <= avail,
+            "free на момент замера ≤ оценки"
+        );
         // Счётчики снимка согласованы; давление и swap читаются.
         let s = memory_snapshot().expect("снимок памяти");
         assert!(

@@ -4274,10 +4274,15 @@ mod tests {
         if ort.is_file() && std::env::var_os("ORT_DYLIB_PATH").is_none() {
             std::env::set_var("ORT_DYLIB_PATH", &ort);
         }
-        // Кейсы обязаны быть уникальными и валидными ДО запуска.
+        // Кейсы обязаны быть уникальными ПО КОНФИГУРАЦИИ (P,W,C,T) и
+        // валидными ДО запуска — повтор под другим тегом не считается
+        // отдельной топологией (B-final).
         let mut seen = std::collections::HashSet::new();
-        for (tag, ..) in cases {
-            assert!(seen.insert(*tag), "[{tag_prefix}] повтор кейса {tag}");
+        for (tag, p, w, c, t) in cases {
+            assert!(
+                seen.insert((*p, *w, *c, *t)),
+                "[{tag_prefix}] повтор конфигурации P={p} W={w} C={c} T={t} ({tag})"
+            );
         }
         let caps0 = crate::hwlimits::HardwareCapabilities::detect_fresh();
         for (tag, p, w, c, t) in cases {
