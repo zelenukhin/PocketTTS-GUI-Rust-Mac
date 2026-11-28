@@ -29,15 +29,21 @@ B1 (модель v3, swap не кредитуется) реальные parity/R
 `docs/G68_FIX_REPORT.md`. CLI smoke — SHA `49a8ad38…`
 (эталон, семантика синтеза не менялась). Все findings review закрыты,
 кроме R7 (DEFER до G6.10). B-final (free-at-measurement, bounded shutdown)
-выполнен; checkpoint B принят условно. **G6.9 — PARTIAL / BLOCKED:** после освобождения стенда (pressure=1,
-swap=0) получены реальные screening-данные: 1 Pocket T=1..4 Fast
-INT8/FP32, T=1/4 Slow INT8/FP32; 2 Pocket Fast INT8/FP32 (P1W2C2 vs
-P2W1C2); 3 Pocket INT8 P1W3C3; parity INT8/FP32/R1 P1↔P>1 (SHA
-`ec371975…`/`bb2991fa…`/`885a2ecf…`). 4–8 Pocket и finalist-статистика
-(медианы/Pareto) не выполнены: admission v3 колеблется 1.6–4.2 ГиБ,
-default P1W2C2T4 проходит не всегда — usability blocker, нужно решение
-по калибровке. Отчёт — `docs/G69_M1_PARALLEL_RESEARCH.md`; harness/
-runner — tools/g69_*.sh, real_g69_matrix. **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
+выполнен; checkpoint B принят условно. **G6.9 — READY (checkpoint C):** согласованная калибровка **RAM v4**
+(Normal free+U, Warning U/4, Critical/Unknown free, cap total) закрыла
+usability blocker; на чистом стенде (pressure=1, swap=0) оценка 4.0–5.8
+ГиБ, default P1W2 допускается. Реальные измерения: 1P T-sweep Fast
+INT8/FP32 и Slow T1–T4; 2P Fast INT8/FP32; 3P INT8; 4P INT8
+P1W4/P2W2/P4W1 (C=4,T=2); finalists 3 повтора в перемешанном порядке
+для 4 групп (медианы RTF: Fast FP32 Optimal 0.300 n=5, Fast INT8
+P1W4C4T2 0.156 n=5, Slow FP32 T4 0.432 n=4, Slow INT8 T4 0.271 n=4);
+parity после v4 INT8 7/7, FP32 7/7, R1 5/5 (P1↔P>1, до 4 Pocket) —
+SHA `ec371975…`/`bb2991fa…`/`885a2ecf…`; phys_footprint_peak
+0.37–0.43 ГиБ/Pocket (RSS 1.2–1.5), 4P INT8 1.23–1.26 ГиБ; 6/8 Pocket —
+объективный SKIP_RAM. Denoise-модель отсутствует, FFmpeg MP3 измерен
+отдельно. Отчёт — `docs/G69_M1_PARALLEL_RESEARCH.md`, raw TSV —
+`docs/G69_RESULTS_RAW.tsv`; harness/runner — tools/g69_*.sh,
+real_g69_matrix. **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
 допустимые диапазоны определяются реальными характеристиками компьютера
 (P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..16; N — логические ядра ОС);
 на macOS работает bounded-эвристика доступной RAM (G6.8-FIX/B1:
@@ -249,20 +255,18 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     приёмки; PR не сливать.**
 
 
-14. **G6.9 Research (2026-11-29) — PARTIAL, checkpoint C не достигнут.**
-    Harness доведён по ревью: per-run pre/post pressure/swap/free,
-    монитор с безопасной отменой своего задания, startup/TTFC/steady,
-    CPU/peak RSS/опциональный footprint, p95 чанков, корректный WAV,
-    run_id/хеши, изоляция «один кейс — процесс» + release памяти,
-    ограниченные повторы без обхода admission. Реальные данные: T-sweep
-    Fast INT8/FP32 (1 Pocket), Slow T=1/4, 2 Pocket INT8/FP32,
-    3 Pocket INT8; parity INT8 (6 конфигураций), FP32 (5), R1 (5) —
-    побайтово, P1 и P>1. 4 Pocket (P1W4/P2W2/P4W1) — SKIP_RAM
-    (3.7 < 4.2 ГиБ), 6/8 — нет. Usability blocker: v3-оценка колеблется
-    1.6–4.2 ГиБ, default P1W2C2T4 проходит не всегда; предложение
-    калибровки в отчёте §6, production не менялся. Finalist-статистика
-    (3+ повтора, медианы, Pareto), физический footprint, denoise/FFmpeg
-    и полный T-sweep Slow — остаются. READY не объявлен.
+14. **G6.9 Research (2026-11-29) — READY, checkpoint C.**
+    v4: Normal free+U, Warning U/4, Critical/Unknown free, cap total;
+    тесты Normal/Warning/Critical/Unknown, U=0, overflow, cap, fallback,
+    v3-vs-v4 на реальных снимках. Harness: CPU через
+    getrusage(SELF/CHILDREN) (P>1 без 0.01-артефактов), phys_footprint_peak
+    baseline/incremental, thermal, policy в TSV, изоляция кейсов,
+    перемешанные finalists. Реальные данные по 4 группам + 2/3/4 Pocket
+    (INT8) + 4P топологии; parity после v4 INT8 7/7, FP32 7/7, R1 5/5.
+    6/8 Pocket не допускаются на 16 ГиБ (SKIP документирован); FP32 4P —
+    только parity P2W2C2; denoise-модель отсутствует; FFmpeg MP3 измерен.
+    Профили: Optimal P1W2C2T4 подтверждён, Productive-кандидат INT8
+    P1W4C4T2; политика пресетов — G6.10 (R7).
 
 ## Исследование CoreML/MLX (B1–B5) — завершено 2026-11-15
 
