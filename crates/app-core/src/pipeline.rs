@@ -1693,7 +1693,9 @@ mod publish_phase_tests {
     /// воркеров (эквивалент P=1, W=8, C=8 для моков; реальные Pocket
     /// проверяются на железе): план из ≥24 чанков распределяется между 8
     /// воркерами БЕЗ потерь и дублирования, sink получает чанки строго по
-    /// порядку, задействованы все воркеры. Механика очередей/backpressure
+    /// порядку; создание всех 8 воркеров и фактическое параллельное
+    /// распределение проверяются раздельно (R5: без флейка под нагрузкой).
+    /// Механика очередей/backpressure
     /// не зависит от числа воркеров (реальные ограничения — в gui/hwlimits).
     #[test]
     fn pooled_eight_workers_no_loss_dup_and_ordered() {
@@ -1708,8 +1710,16 @@ mod publish_phase_tests {
         // воркер-рекордёр: отмечает, каким wid обработан каждый индекс
         // чанка (защита от потери/дубля — ровно один заход на индекс)
         let seen: Arc<Mutex<std::collections::HashMap<u64, usize>>> = Arc::default();
+        // R5: отдельно фиксируем ФАКТ создания воркеров (фабрика вызывается
+        // каждым потоком пула при старте). Это детерминированная проверка
+        // «создано 8 воркеров»; распределение задач планировщиком не
+        // гарантирует, что каждый поток успеет взять задачу (флейк под
+        // нагрузкой) — оно проверяется отдельно (≥2).
+        let created: Arc<Mutex<std::collections::HashSet<usize>>> = Arc::default();
         let factory_seen = Arc::clone(&seen);
+        let factory_created = Arc::clone(&created);
         let factory = move |wid: usize, _seed: u64| {
+            factory_created.lock().unwrap().insert(wid);
             Ok(RecordingWorker {
                 wid,
                 seen: Arc::clone(&factory_seen),
@@ -1772,11 +1782,18 @@ mod publish_phase_tests {
         indices.sort_unstable();
         let expected: Vec<u64> = (0..total as u64).collect();
         assert_eq!(indices, expected, "потери/дубли чанков");
-        // задействованы все 8 воркеров (ср. P=1 W=8: min(W,C)=8 Pocket)
+        // R5: ровно 8 воркеров СОЗДАНО (детерминированно — фабрика
+        // вызывается на каждый поток пула), ср. P=1 W=8: min(W,C)=8 Pocket.
+        let created = created.lock().unwrap();
+        assert_eq!(created.len(), 8, "созданы воркеры: {created:?}");
+        drop(created);
+        // Задачи распределялись реально параллельно: под нагрузкой ОС может
+        // не успеть запустить все потоки до конца коротких задач, поэтому
+        // здесь проверяется ≥2 (не «все 8») — инварианты потерь/дублей/
+        // порядка выше не ослабляются.
         let distinct_workers: std::collections::HashSet<usize> = seen.values().copied().collect();
-        assert_eq!(
-            distinct_workers.len(),
-            8,
+        assert!(
+            distinct_workers.len() >= 2,
             "работали воркеры: {distinct_workers:?}"
         );
         // sink получил чанки строго по порядку
