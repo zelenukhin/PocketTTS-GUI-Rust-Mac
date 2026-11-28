@@ -373,6 +373,29 @@ impl ShtormApp {
         if crate::settings::apply_bundle_runtime_defaults(&mut settings) {
             note = format!("{note}; выходной каталог по умолчанию перенесён в Documents");
         }
+        // G6.8: жёсткие аппаратные диапазоны применяются к загруженной
+        // конфигурации — перенос настроек с более мощного компьютера
+        // диагностируется в стартовой заметке (значения показываются
+        // пользователю, молчаливой подмены нет). Временная доступность
+        // RAM настройки НЕ уменьшает: RAM-допуск проверяется отдельно
+        // (предупреждением в GUI и повторно перед запуском).
+        let adjusted = settings.clamped();
+        let parallel_note = if adjusted {
+            let par = settings.parallel_cpu;
+            format!(
+                "; конфигурация параллельной обработки уменьшена под это устройство \
+                 ({} лог. ядер): P={} W={} C={}",
+                crate::hwlimits::HardwareCapabilities::detect().logical_cpus,
+                par.processes,
+                par.workers_per_process,
+                par.max_concurrent_chunks
+            )
+        } else {
+            String::new()
+        };
+        if !parallel_note.is_empty() {
+            note = format!("{note}{parallel_note}");
+        }
         // G5.2 (визуальный контроль): ни один кадр ещё не нарисован — если
         // пометить тему «применённой» здесь, update() никогда не вызовет
         // set_visuals и приложение стартует со светлым дефолтом eframe даже
@@ -1697,22 +1720,25 @@ fn combo_row(
 /// строки, поэтому длинный путь не выталкивает кнопку за пределы окна.
 const BROWSE_BUTTON_WIDTH: f32 = 92.0;
 
-/// G6.6: блок «Параллельная обработка» для каталога. Кнопки пресетов
+/// G6.6/G6.8: блок «Параллельная обработка» для каталога. Кнопки пресетов
 /// задают ПОЛНУЮ конфигурацию (адаптация под CPU/RAM текущей машины);
-/// ручная правка любого поля переводит профиль в «Свой».
+/// ручная правка любого поля переводит профиль в «Свой». Диапазоны значений
+/// определяются реальными характеристиками компьютера (`hwlimits`):
+/// P 1..=N, W 1..=floor(N/P), C 1..=P×W, T 1..=16 — фиксированные потолки
+/// (P≤2, W≤2, P×W≤4) сняты; превышение бюджета C×T>N и нехватка RAM —
+/// неблокирующие предупреждения (запуск перепроверяет RAM).
 fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
-    use crate::settings::{parallel_limits, ParallelProfile, ParallelSettings};
+    use crate::settings::{ParallelProfile, ParallelSettings};
 
-    let (pmax, wmax) = parallel_limits();
+    let caps = crate::hwlimits::HardwareCapabilities::detect();
     let mut cfg = s.parallel_config();
-    let logical = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(8);
     let precision = s.model.precision();
 
-    // правка поля: профиль → «Свой», значения зажимаются, F ≤ P×W
+    // правка поля: аппаратный зажим зависимых параметров (приоритет —
+    // только что изменённому полю; независимые значения не трогаются),
+    // профиль → «Свой»
     let edited = |cfg: &mut ParallelSettings| {
-        cfg.clamp();
+        cfg.clamp_to(&caps);
         cfg.profile = ParallelProfile::Custom;
     };
 
@@ -1723,10 +1749,13 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                 .on_hover_text(
                     "Процесс (P) — рабочий процесс с Pocket; при P=1 пул живёт в \
                  процессе приложения, при P>1 — в дочерних процессах. Воркер (W) = \
-                 постоянный Pocket (набор ONNX-сессий), создаётся один раз на задание. \
-                 Одновременные чанки (C) ограничивают параллелизм чанков текущего \
-                 файла (файлов в обработке всегда максимум 1). ORT-потоки (T) — \
-                 intra-op потоки одной ONNX-сессии.",
+                 постоянный Pocket (набор из 5 ONNX-сессий), создаётся один раз на \
+                 задание. Одновременные чанки (C) ограничивают параллелизм чанков \
+                 текущего файла (файлов в обработке всегда максимум 1). ORT-потоки \
+                 (T) — intra-op потоки одной ONNX-сессии. Ограничения привязаны к \
+                 этому компьютеру: P ≤ N, W ≤ N/P (итого P×W ≤ N логических ядер), \
+                 C ≤ P×W, T 1..16. Чем больше Pocket, тем больше RAM (≈1.1 ГБ FP32 \
+                 / 0.7 ГБ INT8 на Pocket)",
                 );
         });
         ui.horizontal(|ui| {
@@ -1738,9 +1767,9 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                 .button("Производительный")
                 .on_hover_text("Приоритет общей скорости пакетной обработки (больше ресурсов)");
             if optimal.clicked() {
-                cfg = ParallelSettings::preset_optimal(logical, precision);
+                cfg = ParallelSettings::preset_optimal_for(&caps, precision);
             } else if productive.clicked() {
-                cfg = ParallelSettings::preset_productive(logical, precision);
+                cfg = ParallelSettings::preset_productive_for(&caps, precision);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 secondary_label(ui, format!("Режим: {}", cfg.profile.label()));
@@ -1748,11 +1777,11 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
         });
         // правки полей выполняются в копиях (две колонки — два замыкания);
         // слияние и перевод профиля в «Свой» — после two_columns
+        let ranges = crate::hwlimits::combo_ranges(&cfg, &caps);
         let (mut processes, mut wpp) = (cfg.processes, cfg.workers_per_process);
         let (mut files, mut threads_t) = (cfg.max_concurrent_chunks, cfg.ort_threads);
         let mut left_changed = false;
         let mut right_changed = false;
-        let pockets_for_files = cfg.total_pockets();
         two_columns(
             ui,
             |ui| {
@@ -1762,12 +1791,17 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                     "par_processes",
                     &processes.to_string(),
                     |ui| {
-                        for p in 1..=pmax {
+                        for p in 1..=ranges.max_processes {
                             left_changed |= ui
                                 .selectable_value(&mut processes, p, p.to_string())
                                 .clicked();
                         }
                     },
+                )
+                .on_hover_text(
+                    "Рабочие процессы с Pocket (P). Максимум — логические ядра CPU \
+                     этого компьютера. При P=1 пул живёт в процессе приложения, при \
+                     P>1 — в дочерних процессах (изоляция памяти, IPC).",
                 );
                 combo_row(
                     ui,
@@ -1775,11 +1809,16 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                     "par_workers",
                     &wpp.to_string(),
                     |ui| {
-                        for w in 1..=wmax {
+                        for w in 1..=ranges.max_workers {
                             left_changed |=
                                 ui.selectable_value(&mut wpp, w, w.to_string()).clicked();
                         }
                     },
+                )
+                .on_hover_text(
+                    "Постоянных Pocket на процесс (W). Жёсткий предел — \
+                     floor(ядра/P): суммарно P×W не больше числа логических ядер. \
+                     При увеличении P допустимое W пересчитывается автоматически.",
                 );
             },
             |ui| {
@@ -1789,7 +1828,7 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                     "par_chunks",
                     &files.to_string(),
                     |ui| {
-                        for f in 1..=pockets_for_files {
+                        for f in 1..=ranges.max_chunks {
                             right_changed |=
                                 ui.selectable_value(&mut files, f, f.to_string()).clicked();
                         }
@@ -1798,8 +1837,10 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                 .on_hover_text(
                     "Верхний предел чанков текущего файла, синтезируемых одновременно \
                      (min(C, P×W, оставшихся чанков)). C не создаёт дополнительные \
-                     Pocket — только ограничивает параллелизм. Файлов в обработке \
-                     всегда не более одного.",
+                     Pocket — только ограничивает параллелизм. Допустимо от 1 до \
+                     P×W; при изменении P/W диапазон пересчитывается, сохранённое \
+                     допустимое значение не подменяется. Файлов в обработке всегда \
+                     не более одного.",
                 );
                 combo_row(
                     ui,
@@ -1807,7 +1848,7 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                     "par_threads",
                     &threads_t.to_string(),
                     |ui| {
-                        for t in 1..=16u32 {
+                        for t in 1..=crate::hwlimits::ORT_THREADS_MAX {
                             right_changed |= ui
                                 .selectable_value(&mut threads_t, t, t.to_string())
                                 .clicked();
@@ -1815,8 +1856,12 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                     },
                 )
                 .on_hover_text(
-                    "Intra-op потоки ONNX Runtime на одну ONNX-сессию (Pocket). \
-                     Изменение потоков ORT может изменить побитовый результат синтеза.",
+                    "Intra-op потоки ONNX Runtime на одну ONNX-сессию (в Pocket их \
+                     5, у каждой свой пул ORT-потоков; ORT-потоки — не системные \
+                     потоки процессов). Диапазон 1..16 не связан с P/W. Рекомендация: \
+                     C×T ≤ числа ядер; сознательное превышение возможно — оно не \
+                     запрещает запуск и не меняет T. Изменение потоков ORT может \
+                     изменить побитовый результат синтеза.",
                 );
             },
         );
@@ -1827,27 +1872,50 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
             cfg.ort_threads = threads_t;
             edited(&mut cfg);
         }
-        // компактная конфигурация + оценка ресурсов по ПЛАНИРУЕМЫМ к
-        // загрузке Pocket (P=1 → min(W,C); P>1 → P×W) — G6.7.1;
-        // перевод MB → GB выполняется ровно один раз, здесь
+        // сводная валидация той же логикой, что и при запуске (G6.8):
+        // конфигурация, бюджет и оценка RAM по ПЛАНИРУЕМЫМ к загрузке
+        // Pocket (P=1 → min(W,C); P>1 → P×W)
+        let v = crate::hwlimits::validate(&cfg, &caps, precision);
         ui.horizontal(|ui| {
             secondary_label(ui, cfg.summary_line());
-            let pockets = cfg.planned_pockets();
-            let per = match precision {
-                shtorm_engine::ModelPrecision::Fp32 => 1.1,
-                shtorm_engine::ModelPrecision::Int8 => 0.7,
-            };
             secondary_label(
                 ui,
-                format!("· ~{:.1} ГБ RAM (приблизительно)", pockets as f64 * per),
+                format!("· RAM ≈ {}", crate::hwlimits::format_gb(v.ram.required_mb)),
             );
         })
         .response
         .on_hover_text(
             "P — процессы, W — Pocket на процесс, C — одновременно синтезируемых \
-             чанков текущего файла, T — потоки ORT на сессию. Каталог: файлы строго \
-             последовательны, чанки файла параллельны. Одиночный TXT — тот же пул.",
+             чанков текущего файла, T — потоки ORT на сессию. «Настроено N Pocket» \
+             против «будет загружено M» — при P=1 и C<W пул создаёт только min(W, C) \
+             Pocket. Каталог: файлы строго последовательны, чанки файла параллельны. \
+             Одиночный TXT — тот же пул.",
         );
+        ui.horizontal(|ui| {
+            secondary_label(
+                ui,
+                format!(
+                    "CPU: {} ядер · вычислительный бюджет {} / {}",
+                    caps.logical_cpus, v.cpu_budget, caps.logical_cpus
+                ),
+            );
+            secondary_label(ui, v.ram.short_line());
+        });
+        if v.budget_exceeds_cores {
+            hint(
+                ui,
+                "Вычислительный бюджет превышает количество ядер CPU. Возможна \
+                 конкуренция за вычислительные ресурсы (запуск не запрещён)",
+            );
+        }
+        if !v.ram.fits {
+            hint(
+                ui,
+                "Недостаточно RAM для этой конфигурации: перед запуском она будет \
+                 перепроверена; при нехватке синтез не начнётся с объяснением — \
+                 уменьшите Pocket или выберите INT8. Сохранённые настройки не меняются",
+            );
+        }
         if cfg.ort_threads != 4 {
             hint(
                 ui,
@@ -3198,6 +3266,87 @@ mod tests {
             let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
             assert_eq!(app.settings.chunking_mode, mode, "режим пережил кадр");
         }
+    }
+
+    /// G6.8: блок «Параллельная обработка» рендерит ШИРОКИЕ аппаратные
+    /// конфигурации без паники и НЕ подменяет значения пользователя без
+    /// правки (в т.ч. конфигурацию с превышением бюджета C×T > N — она
+    /// даёт предупреждение, но остаётся как есть). Порядок параметров P/W/C
+    /// и T независим (T не связан с числом ядер жёстко).
+    #[test]
+    fn update_ui_renders_wide_parallel_configs_without_substitution() {
+        let conf = close_sandbox("parextui");
+        let mut app = ShtormApp::with_conf_path(conf.clone());
+        app.settings.model_open = true;
+        app.settings.pauses_open = true;
+        let ctx = egui::Context::default();
+        ctx.style_mut(|st| st.animation_time = 0.0);
+        // cfg(test)-характеристики детерминированы: N=8, RAM 16 ГиБ
+        // (hwlimits::TEST_DEFAULT_*): все комбинации допустимы по CPU
+        for (p, w, c, t) in [
+            (8u32, 1u32, 8u32, 1u32),
+            (4, 2, 8, 2),
+            (2, 4, 8, 4),
+            (1, 8, 8, 16),
+            (4, 2, 8, 16), // C×T=128 > N: только предупреждение
+        ] {
+            app.settings.parallel_cpu = crate::settings::ParallelSettings {
+                profile: crate::settings::ParallelProfile::Custom,
+                processes: p,
+                workers_per_process: w,
+                max_concurrent_chunks: c,
+                ort_threads: t,
+            };
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+            let ps = app.settings.parallel_cpu;
+            assert_eq!(
+                (
+                    ps.processes,
+                    ps.workers_per_process,
+                    ps.max_concurrent_chunks,
+                    ps.ort_threads
+                ),
+                (p, w, c, t),
+                "кадр не подменил конфигурацию"
+            );
+        }
+    }
+
+    /// G6.8 (ТЗ §12): конфигурация, перенесённая с более мощного
+    /// компьютера, зажимается при загрузке до аппаратных пределов ЭТОГО
+    /// устройства, и в стартовой заметке явно сказано, что и почему
+    /// уменьшено (никакой молчаливой подмены; RAM-настройки при этом
+    /// НЕ уменьшаются — временная память не влияет на сохранённые поля).
+    #[test]
+    fn oversized_parallel_config_from_other_machine_is_clamped_with_note() {
+        let conf = close_sandbox("parbig");
+        // конфиг «с 18-ядерной машины»: P=16, W=16, C=256, T=16
+        std::fs::write(
+            &conf,
+            r#"{"parallel_cpu": {"profile": "Custom", "processes": 16,
+                "workers_per_process": 16, "max_concurrent_chunks": 256,
+                "ort_threads": 16}}"#,
+        )
+        .unwrap();
+        let app = ShtormApp::with_conf_path(conf);
+        // cfg(test): N=8, W ≤ floor(8/8)=1, C ≤ 8
+        let ps = app.settings.parallel_cpu;
+        assert_eq!(
+            (
+                ps.processes,
+                ps.workers_per_process,
+                ps.max_concurrent_chunks
+            ),
+            (8, 1, 8),
+            "зажато под устройство"
+        );
+        assert_eq!(ps.ort_threads, 16, "T в допустимом диапазоне не тронут");
+        assert!(
+            app.load_note.contains("уменьшена под это устройство"),
+            "диагностика переноса: {}",
+            app.load_note
+        );
+        assert!(app.load_note.contains("P=8 W=1 C=8"), "{}", app.load_note);
     }
 
     /// G7: переключение режима и правка «Максимум символов» переживают
