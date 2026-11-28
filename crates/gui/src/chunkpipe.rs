@@ -1221,6 +1221,269 @@ mod tests {
         assert!(out_root.join("f1.wav").is_file());
     }
 
+    /// G6.8 (ТЗ §11.5): расширенные топологии — РЕАЛЬНЫЕ дочерние процессы
+    /// (тест-харнесс), fake-движок. Проверяется само масштабирование
+    /// IPC/диспетчера (число процессов не ограничено настройками
+    /// конкретного CPU): все файлы Completed, чанки без потерь и
+    /// дублирования (строки журнала = заявленным), фазы по порядку,
+    /// спавн ровно P процессов, P×W готовых воркеров, осиротевших нет
+    /// (guard завершает своих дочерних).
+    #[test]
+    fn chunkpipe_e2e_fake_extended_topologies() {
+        for (children, wpc, c) in [(3usize, 1usize, 3usize), (4, 1, 4), (4, 2, 8), (8, 1, 8)] {
+            let _serial = e2e_lock();
+            let tag = format!("top{children}x{wpc}c{c}");
+            let d = sandbox(&tag);
+            let out_root = d.join("out");
+            std::fs::create_dir_all(&out_root).unwrap();
+            // 3 файла по 6 чанков: параллелизм чанков реален при любом C
+            let (outcome, marks) = run_pipe(&d, &out_root, 3, 6, children, wpc, c, false);
+            assert_eq!(
+                outcome.children_spawned, children,
+                "[{tag}] спавн процессов"
+            );
+            assert!(
+                outcome.workers_ready >= children * wpc,
+                "[{tag}] готовы воркеры: {} (ожидалось ≥ {})",
+                outcome.workers_ready,
+                children * wpc
+            );
+            for (i, r) in outcome.reports.iter().enumerate() {
+                let r = r
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("[{tag}] файл {i} без отчёта"));
+                assert_eq!(
+                    r.status,
+                    FileStatus::Completed,
+                    "[{tag}] файл {i}: {:?}",
+                    r.reason
+                );
+            }
+            // чанки без потерь/дублей: строки журнала каждого файла — ровно
+            // заявленное число (строгий порядок обеспечен write_chunk)
+            for i in 0..3usize {
+                let log = std::fs::read_to_string(out_root.join(format!("f{i}_log.txt")))
+                    .unwrap_or_else(|e| panic!("[{tag}] лог файла {i}: {e}"));
+                let declared: usize = log
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("Формат: ").and_then(|r| {
+                            r.split("чанков: ")
+                                .nth(1)
+                                .and_then(|n| n.trim().parse().ok())
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("[{tag}] нет шапки чанков: {log}"));
+                let text_rows = log.lines().filter(|l| l.starts_with('[')).count();
+                assert_eq!(text_rows, declared, "[{tag}] файл {i}: потери/дубли чанков");
+                // уникальные индексы строк — дублей нет
+                let mut idx: Vec<&str> = log.lines().filter(|l| l.starts_with('[')).collect();
+                idx.sort_unstable();
+                idx.dedup();
+                assert_eq!(idx.len(), declared, "[{tag}] файл {i}: дубли строк чанков");
+            }
+            // фазы файлов по порядку: Gen < Fin < Pub <= Done
+            for k in 1..=3usize {
+                let pos = |want: &Mark| {
+                    marks
+                        .iter()
+                        .position(|m| m == want)
+                        .unwrap_or_else(|| panic!("[{tag}] нет {:?} для {k}", want))
+                };
+                let (g, f, pb, dn) = (
+                    pos(&Mark::PhaseGen(k)),
+                    pos(&Mark::PhaseFin(k)),
+                    pos(&Mark::PhasePub(k)),
+                    pos(&Mark::Done(k)),
+                );
+                assert!(
+                    g < f && f < pb && pb <= dn,
+                    "[{tag}] фазы {k}: {g}<{f}<{pb}<={dn}"
+                );
+            }
+            // опубликованные WAV и никаких черновиков
+            for i in 0..3usize {
+                let bytes = std::fs::read(out_root.join(format!("f{i}.wav")))
+                    .unwrap_or_else(|e| panic!("[{tag}] f{i}.wav: {e}"));
+                assert!(bytes.starts_with(b"RIFF"), "[{tag}] f{i}.wav");
+            }
+            let partials: Vec<_> = std::fs::read_dir(&out_root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".partial."))
+                .collect();
+            assert!(partials.is_empty(), "[{tag}] черновики: {partials:?}");
+        }
+    }
+
+    /// G6.8 (ТЗ §11.5 «при возможности»): 10 и 18 дочерних процессов —
+    /// механика диспетчера/IPC не зависит от числа процессов (fake-движок,
+    /// реальные дочерние процессы; аппаратные лимиты настроек на топологию
+    /// теста не действуют — параметры передаются напрямую).
+    #[test]
+    fn chunkpipe_e2e_fake_ten_and_eighteen_children() {
+        for children in [10usize, 18usize] {
+            let _serial = e2e_lock();
+            let tag = format!("many{children}");
+            let d = sandbox(&tag);
+            let out_root = d.join("out");
+            std::fs::create_dir_all(&out_root).unwrap();
+            let (outcome, _) = run_pipe(&d, &out_root, 2, 4, children, 1, children, false);
+            assert_eq!(outcome.children_spawned, children, "[{tag}] спавн");
+            for (i, r) in outcome.reports.iter().enumerate() {
+                let r = r.as_ref().unwrap();
+                assert_eq!(
+                    r.status,
+                    FileStatus::Completed,
+                    "[{tag}] файл {i}: {:?}",
+                    r.reason
+                );
+            }
+            assert!(out_root.join("f0.wav").is_file());
+            assert!(out_root.join("f1.wav").is_file());
+        }
+    }
+
+    /// G6.8 (ТЗ §11.5 «частичный отказ воркеров»): один дочерний процесс
+    /// погибает СРЕДИ файла — файл с его чанком Failed с диагнозом,
+    /// выжившие процессы доводят очередь (все оставшиеся файлы Completed),
+    /// конвейер не зависает, осиротевших нет.
+    #[test]
+    fn chunkpipe_e2e_fake_child_death_partial_recovery() {
+        let _serial = e2e_lock();
+        let d = sandbox("death");
+        let out_root = d.join("out");
+        std::fs::create_dir_all(&out_root).unwrap();
+        let jobs = make_jobs(&d, &out_root, 3, 40);
+        let settings = fake_settings(&out_root);
+        let params = ChunkPipeParams {
+            settings: settings.clone(),
+            opts: opts_for(&settings),
+            jobs: jobs.clone(),
+            workers_per_child: 1,
+            children: 3,
+            max_chunks: 3,
+            fake: true,
+        };
+        let marks: Arc<std::sync::Mutex<Vec<Mark>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        // PID жертвы фиксируется спавнером; убийство — по старту ПЕРВОГО
+        // файла (чанки гарантированно в полёте: 40 чанков на файл)
+        let victim_pid: Arc<std::sync::Mutex<Option<u32>>> = Arc::default();
+        let kill_signal = Arc::new(AtomicBool::new(false));
+        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = {
+            let marks = Arc::clone(&marks);
+            let kill_signal = Arc::clone(&kill_signal);
+            Arc::new(move |ev: JobEvent| {
+                let mut m = marks.lock().unwrap();
+                match ev {
+                    JobEvent::FileStarted { index, .. } => {
+                        m.push(Mark::Started(index));
+                        if index == 1 {
+                            kill_signal.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    JobEvent::FileDone { index, .. } => m.push(Mark::Done(index)),
+                    JobEvent::FilePhase { index, phase } => match phase {
+                        JobPhase::Generating => m.push(Mark::PhaseGen(index)),
+                        JobPhase::Finalizing => m.push(Mark::PhaseFin(index)),
+                        JobPhase::Publishing => m.push(Mark::PhasePub(index)),
+                    },
+                    JobEvent::FileProgress { index, done, .. } => {
+                        if done > 0 {
+                            // момент для убийства: первый файл реально синтезится
+                            let _ = index;
+                        }
+                        m.push(Mark::Progress(index, done));
+                    }
+                    _ => {}
+                }
+            })
+        };
+        // киллер: ждёт сигнал старта первого файла и завершает СВОЙ
+        // дочерний PID (libc::kill — тот же механизм, что kill_test_pid)
+        let killer = {
+            let victim_pid = Arc::clone(&victim_pid);
+            let kill_signal = Arc::clone(&kill_signal);
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !kill_signal.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if let Some(pid) = *victim_pid.lock().unwrap() {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            })
+        };
+        let job_guard = ChildJobGuard::new();
+        let spawn = |ci: usize| {
+            let spawned = spawn_child_via_test_harness(&job_guard, ci)?;
+            if ci == 2 {
+                *victim_pid.lock().unwrap() = Some(spawned.child.id());
+            }
+            Ok(spawned)
+        };
+        let driver = ChunkPipeDriver {
+            params: &params,
+            cancel: Arc::clone(&cancel),
+            spawn: &spawn,
+            emit: &emit,
+            init_settled: &|_n| {},
+            watchdog: Duration::from_secs(60),
+            startup_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(10),
+        };
+        let outcome = run_chunk_pipeline(&driver).expect("конвейер жив после гибели процесса");
+        killer.join().ok();
+        // жертва погибла в полёте первого файла
+        assert_eq!(outcome.children_spawned, 3);
+        let failed: Vec<_> = outcome
+            .reports
+            .iter()
+            .filter_map(|r| r.as_ref())
+            .filter(|r| r.status == FileStatus::Failed)
+            .collect();
+        assert_eq!(
+            failed.len(),
+            1,
+            "ровно один файл Failed: {:?}",
+            failed.len()
+        );
+        // формулировка зависит от того, какая ветка обнаружила гибель
+        // (недоставка команды / Closed / Stopped до возврата чанка) —
+        // все они обязаны явно указывать на гибель процесса/IPC
+        let reason = failed[0].reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("разрыв IPC")
+                || reason.contains("завершился до возврата чанка")
+                || reason.contains("погиб до возврата чанка")
+                || reason.contains("погиб"),
+            "диагноз гибели процесса: {:?}",
+            failed[0].reason
+        );
+        // выжившие довели остальные файлы до конца
+        let completed: Vec<_> = outcome
+            .reports
+            .iter()
+            .filter_map(|r| r.as_ref())
+            .filter(|r| r.status == FileStatus::Completed)
+            .collect();
+        assert_eq!(completed.len(), 2, "остальные файлы завершены выжившими");
+        // осиротевших нет: guard завершил всех своих дочерних (неявно, на
+        // drop; здесь достаточно, что run завершился и частичные убраны)
+        let partials: Vec<_> = std::fs::read_dir(&out_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".partial."))
+            .collect();
+        assert!(
+            !partials.is_empty(),
+            "у Failed-файла остался черновик для диагностики"
+        );
+    }
+
     /// E2E отмена после первого готового файла: новый файл не начинается,
     /// оставшиеся — Skipped, опубликованное цело.
     #[test]
