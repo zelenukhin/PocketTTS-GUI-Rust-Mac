@@ -4347,39 +4347,27 @@ mod tests {
             / 1024
     }
 
-    /// ps time: MM:SS.cc или HH:MM:SS → секунды.
-    fn g69_parse_ps_time(s: &str) -> f64 {
-        let parts: Vec<&str> = s.trim().split(':').collect();
-        let num = |x: &str| x.parse::<f64>().unwrap_or(0.0);
-        match parts.len() {
-            2 => num(parts[0]) * 60.0 + num(parts[1]),
-            3 => num(parts[0]) * 3600.0 + num(parts[1]) * 60.0 + num(parts[2]),
-            _ => 0.0,
+    /// CPU-время процесса и его дождавшихся детей (getrusage), секунды.
+    /// Для P>1 дочерние процессы учитываются через RUSAGE_CHILDREN даже
+    /// после завершения/reap — в отличие от ps-снимка дерева.
+    #[cfg(unix)]
+    fn g69_rusage_cpu_seconds(who: libc::c_int) -> f64 {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(who, &mut ru) } != 0 {
+            return 0.0;
         }
+        let tv = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1_000_000.0;
+        tv(ru.ru_utime) + tv(ru.ru_stime)
     }
 
-    fn g69_tree_cpu_seconds(root_pid: u32) -> f64 {
-        let out = match std::process::Command::new("ps")
-            .args(["-Ao", "pid=,ppid=,time="])
-            .output()
-        {
-            Ok(o) => o,
-            Err(_) => return 0.0,
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let tree = g69_tree_pids(root_pid);
-        let mut sum = 0.0;
-        for line in text.lines() {
-            let mut it = line.split_whitespace();
-            if let (Some(pid), Some(_ppid), Some(time)) = (it.next(), it.next(), it.next()) {
-                if let Ok(pid) = pid.parse::<u32>() {
-                    if tree.contains(&pid) {
-                        sum += g69_parse_ps_time(time);
-                    }
-                }
-            }
-        }
-        sum
+    #[cfg(unix)]
+    fn g69_cpu_total_seconds() -> f64 {
+        g69_rusage_cpu_seconds(libc::RUSAGE_SELF) + g69_rusage_cpu_seconds(libc::RUSAGE_CHILDREN)
+    }
+
+    #[cfg(not(unix))]
+    fn g69_cpu_total_seconds() -> f64 {
+        0.0
     }
 
     /// Физический footprint дерева (footprint -p), МиБ. Спавнит процесс на
@@ -4420,6 +4408,7 @@ mod tests {
         min_available_mb: u64,
         max_rss_mb: u64,
         max_footprint_mb: u64,
+        thermal_warning: bool,
         abort_reason: Option<String>,
     }
 
@@ -4443,7 +4432,7 @@ mod tests {
             }));
             let (stop2, live2, cancel2) =
                 (Arc::clone(&stop), Arc::clone(&live), Arc::clone(&cancel));
-            let cpu_start = g69_tree_cpu_seconds(root_pid);
+            let cpu_start = g69_cpu_total_seconds();
             let handle = std::thread::spawn(move || {
                 let baseline = g69_snapshot();
                 let mut tick = 0u32;
@@ -4458,6 +4447,17 @@ mod tests {
                     if footprint && tick % 3 == 0 {
                         g.max_footprint_mb =
                             g.max_footprint_mb.max(g69_tree_footprint_mb(root_pid));
+                    }
+                    if tick % 5 == 0 {
+                        let therm = std::process::Command::new("pmset")
+                            .args(["-g", "therm"])
+                            .output()
+                            .ok()
+                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                            .unwrap_or_default();
+                        if !therm.is_empty() && !therm.contains("No thermal warning") {
+                            g.thermal_warning = true;
+                        }
                     }
                     let swap_growth = snap.swap_used_mb.saturating_sub(baseline.swap_used_mb);
                     let reason = if snap.pressure >= 4 {
@@ -4495,7 +4495,7 @@ mod tests {
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
-            let cpu_end = g69_tree_cpu_seconds(std::process::id());
+            let cpu_end = g69_cpu_total_seconds();
             let live = self.live.lock().unwrap();
             let mut copy = G69Live {
                 max_pressure: live.max_pressure,
@@ -4503,6 +4503,7 @@ mod tests {
                 min_available_mb: live.min_available_mb,
                 max_rss_mb: live.max_rss_mb,
                 max_footprint_mb: live.max_footprint_mb,
+                thermal_warning: live.thermal_warning,
                 abort_reason: live.abort_reason.clone(),
             };
             if copy.min_available_mb == u64::MAX {
@@ -4605,13 +4606,13 @@ mod tests {
     }
 
     const G69_TSV_HEADER: &str =
-        "run_id\tgroup\tprecision\tmodel\tP\tW\tC\tT\trepeat\torder\tstatus\t\
+        "run_id\tgroup\tprecision\tpolicy\tmodel\tP\tW\tC\tT\trepeat\torder\tstatus\t\
 wall_s\tstartup_s\tttfc_s\tsteady_s\taudio_s\trtf\tcpu_util\tpeak_tree_rss_mb\t\
-peak_footprint_mb\tp95_chunk_ms\tmedian_chunk_ms\tmax_chunk_ms\tloaded_pockets\t\
-chunks_done\tchunks_total\tfiles_completed\tadm_available_mb\tadm_free_at_measurement_mb\t\
-pre_pressure\tpost_pressure\tmax_pressure\tswap_used_pre_mb\tswap_used_post_mb\t\
-swap_used_max_mb\tswap_free_post_mb\twav_rate\twav_channels\twav_bits\tcorpus_sha\t\
-voice_sha\tmodel_sha\tabort_reason\tsummary";
+footprint_baseline_mb\tpeak_footprint_mb\tfootprint_incremental_mb\tp95_chunk_ms\t\
+median_chunk_ms\tmax_chunk_ms\tthermal_warning\tloaded_pockets\tchunks_done\tchunks_total\t\
+files_completed\tadm_available_mb\tadm_free_at_measurement_mb\tpre_pressure\tpost_pressure\t\
+max_pressure\tswap_used_pre_mb\tswap_used_post_mb\tswap_used_max_mb\tswap_free_post_mb\t\
+wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason\tsummary";
 
     struct G69Ctx {
         group: String,
@@ -4684,23 +4685,34 @@ voice_sha\tmodel_sha\tabort_reason\tsummary";
             .map(|v| v.to_string())
             .unwrap_or_else(|| "n/a".into());
         let skip_row = |why: &str| -> String {
-            format!(
-                "{run_id}\t{group}\t{prec}\t{model}\t{p}\t{w}\t{c}\t{t}\t{rep}\t{order}\tSKIP_RAM\t\
-0\t0\t0\t0\t0\t-1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{avail}\t{free}\t{pre_p}\t{pre_p}\t{pre_p}\t\
-{su}\t{su}\t{su}\t{sf}\t0\t0\t0\t{corpus}\t{voice}\t{model_sha}\t{why}\t{summary}",
-                group = ctx.group,
-                prec = ctx.precision_label,
-                model = ctx.model_sub,
-                avail = adm.available_mb,
-                free = free_str,
-                pre_p = pre.pressure,
-                su = pre.swap_used_mb,
-                sf = pre.swap_free_mb,
-                corpus = ctx.corpus_sha,
-                voice = ctx.voice_sha,
-                model_sha = ctx.model_sha,
-                summary = adm.short_line(),
-            )
+            // 12 шапка + 19 нулевых метрик (wall..files_completed)
+            let mut f: Vec<String> = vec![
+                run_id.clone(),
+                ctx.group.clone(),
+                ctx.precision_label.to_string(),
+                "v4".into(),
+                ctx.model_sub.clone(),
+                p.to_string(),
+                w.to_string(),
+                c.to_string(),
+                t.to_string(),
+                rep.to_string(),
+                order.to_string(),
+                "SKIP_RAM".into(),
+            ];
+            f.extend(std::iter::repeat_n("0".to_string(), 19));
+            f.push(adm.available_mb.to_string());
+            f.push(free_str.clone());
+            f.extend(std::iter::repeat_n(pre.pressure.to_string(), 3));
+            f.extend(std::iter::repeat_n(pre.swap_used_mb.to_string(), 3));
+            f.push(pre.swap_free_mb.to_string());
+            f.extend(std::iter::repeat_n("0".to_string(), 3));
+            f.push(ctx.corpus_sha.clone());
+            f.push(ctx.voice_sha.clone());
+            f.push(ctx.model_sha.clone());
+            f.push(why.to_string());
+            f.push(adm.short_line());
+            f.join("\t")
         };
         if !adm.fits {
             eprintln!(
@@ -4736,6 +4748,11 @@ voice_sha\tmodel_sha\tabort_reason\tsummary";
         });
         let cancel = Arc::new(AtomicBool::new(false));
         let footprint = std::env::var("SHTORM_G69_FOOTPRINT").as_deref() == Ok("1");
+        let footprint_baseline = if footprint {
+            g69_tree_footprint_mb(std::process::id())
+        } else {
+            0
+        };
         let monitor = G69Monitor::start(std::process::id(), Arc::clone(&cancel), footprint);
         let res = execute_batch(&s, &src, &cancel, &emit);
         let wall = t0.elapsed().as_secs_f64();
@@ -4806,17 +4823,22 @@ voice_sha\tmodel_sha\tabort_reason\tsummary";
             p95,
             group = ctx.group
         );
+        let footprint_incremental = live.max_footprint_mb.saturating_sub(footprint_baseline);
+        let thermal = if live.thermal_warning { "1" } else { "0" };
         format!(
-            "{run_id}\t{group}\t{prec}\t{model}\t{p}\t{w}\t{c}\t{t}\t{rep}\t{order}\t{status}\t\
+            "{run_id}\t{group}\t{prec}\tv4\t{model}\t{p}\t{w}\t{c}\t{t}\t{rep}\t{order}\t{status}\t\
 {wall:.3}\t{startup_s:.3}\t{ttfc_s:.3}\t{steady_s:.3}\t{audio_s:.3}\t{rtf:.4}\t{cpu_util:.3}\t\
-{rss}\t{footprint}\t{p95}\t{median}\t{max_lat}\t{loaded}\t{chunks_done}\t{chunks_total}\t{files_completed}\t\
+{rss}\t{footprint_baseline}\t{footprint}\t{footprint_incremental}\t{p95}\t{median}\t{max_lat}\t{thermal}\t\
+{loaded}\t{chunks_done}\t{chunks_total}\t{files_completed}\t\
 {avail}\t{free_after}\t{pre_p}\t{post_p}\t{max_p}\t{su_pre}\t{su_post}\t{su_max}\t{sf_post}\t\
 {rate}\t{channels}\t{bits}\t{corpus}\t{voice}\t{model_sha}\t{abort}\t{summary}",
             group = ctx.group,
             prec = ctx.precision_label,
             model = ctx.model_sub,
             rss = live.max_rss_mb,
+            footprint_baseline = footprint_baseline,
             footprint = live.max_footprint_mb,
+            thermal = thermal,
             files_completed = report.map(|r| r.completed()).unwrap_or(0),
             avail = avail_for_row,
             pre_p = pre.pressure,
@@ -4989,7 +5011,7 @@ voice_sha\tmodel_sha\tabort_reason\tsummary";
         let tsv = std::env::var("SHTORM_G69_TSV")
             .map(PathBuf::from)
             .unwrap_or_else(|_| out_root.join("results.tsv"));
-        let gate_tsv = out_root.join(format!("gate_{group}.tsv"));
+        let gate_tsv = out_root.join(format!("gate_v4_{group}.tsv"));
         let snap = g69_snapshot();
         let total_ram_mb = crate::hwlimits::HardwareCapabilities::detect_fresh()
             .total_ram_mb
@@ -5012,7 +5034,7 @@ voice_sha\tmodel_sha\tabort_reason\tsummary";
         if !gate_tsv.exists() || gate_tsv.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
             g69_append_row(
                 &gate_tsv,
-                "group\tP\tW\tC\tT\tvalid\tfits\trequired_mb\tavailable_mb\t\
+                "group\tpolicy\tP\tW\tC\tT\tvalid\tfits\trequired_mb\tavailable_mb\t\
 free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
             );
         }
@@ -5035,7 +5057,7 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
                 g69_append_row(
                     &gate_tsv,
                     &format!(
-                        "{group}\t{p}\t{w}\t{c}\t{t}\t{valid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{corpus_sha}",
+                        "{group}\tv4\t{p}\t{w}\t{c}\t{t}\t{valid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{corpus_sha}",
                         adm.fits,
                     adm.required_mb,
                     adm.available_mb,
@@ -5148,9 +5170,7 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
         let (p95, median, max, n) = g69_chunk_latency_ms(&log).expect("латентности");
         assert_eq!((p95, median, max, n), (300, 200, 300, 3));
 
-        // ps time и shuffle.
-        assert!((g69_parse_ps_time("1:02.50") - 62.5).abs() < 1e-9);
-        assert!((g69_parse_ps_time("01:02:03") - 3723.0).abs() < 1e-9);
+        // shuffle.
         let mut a = vec![1, 2, 3, 4, 5, 6];
         let mut b = a.clone();
         g69_shuffle(&mut a, 6909);
