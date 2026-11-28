@@ -34,20 +34,22 @@ B1 (модель v3, swap не кредитуется) реальные parity/R
 usability blocker; на чистом стенде (pressure=1, swap=0) оценка 4.0–5.8
 ГиБ, default P1W2 допускается. Реальные измерения: 1P T-sweep Fast
 INT8/FP32 и Slow T1–T4; 2P Fast INT8/FP32; 3P INT8; 4P INT8
-P1W4/P2W2/P4W1 (C=4,T=2); finalists 3 повтора в перемешанном порядке
+P1W4/P2W2/P4W1 (C=4, T=1/2/4; T=1 — n=1–2); finalists 3 повтора в перемешанном порядке
 для 4 групп (медианы RTF: Fast FP32 Optimal 0.300 n=5, Fast INT8
 P1W4C4T2 0.156 n=5, Slow FP32 T4 0.432 n=4, Slow INT8 T4 0.271 n=4);
 parity после v4 INT8 7/7, FP32 7/7, R1 5/5 (P1↔P>1, до 4 Pocket) —
 SHA `ec371975…`/`bb2991fa…`/`885a2ecf…`; phys_footprint_peak
-0.37–0.43 ГиБ/Pocket (RSS 1.2–1.5), 4P INT8 1.23–1.26 ГиБ; 6/8 Pocket —
-объективный SKIP_RAM. Denoise-модель отсутствует, FFmpeg MP3 измерен
+0.37–0.43 ГиБ/Pocket (RSS 1.2–1.5), 4P INT8 1.23–1.26 ГиБ; 6P/8P
+(все топологии P1W6/P2W3/P3W2/P6W1 и P1W8/P2W4/P4W2/P8W1, T=2) —
+реальные попытки, SKIP_RAM (5.6/6.9 ГиБ против оценки 3.7 ГиБ; 8P
+выше максимальной наблюдённой оценки v4). Denoise-модель отсутствует, FFmpeg MP3 измерен
 отдельно. Отчёт — `docs/G69_M1_PARALLEL_RESEARCH.md`, raw TSV —
 `docs/G69_RESULTS_RAW.tsv`; harness/runner — tools/g69_*.sh,
 real_g69_matrix. **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
 допустимые диапазоны определяются реальными характеристиками компьютера
 (P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..16; N — логические ядра ОС);
 на macOS работает bounded-эвристика доступной RAM (G6.8-FIX/B1:
-host_statistics64 — free + U/2 (Normal) или U/4 (Warning) от ВЕРХНЕЙ
+host_statistics64 — free + U (Normal) или U/4 (Warning) от ВЕРХНЕЙ
 границы file-backed inactive U=min(inactive,external), 0 при
 Critical/Unknown; swap НЕ кредитуется; purgeable/speculative не
 складываются; доказанная нижняя граница L документирована, но не
@@ -262,9 +264,10 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     getrusage(SELF/CHILDREN) (P>1 без 0.01-артефактов), phys_footprint_peak
     baseline/incremental, thermal, policy в TSV, изоляция кейсов,
     перемешанные finalists. Реальные данные по 4 группам + 2/3/4 Pocket
-    (INT8) + 4P топологии; parity после v4 INT8 7/7, FP32 7/7, R1 5/5.
-    6/8 Pocket не допускаются на 16 ГиБ (SKIP документирован); FP32 4P —
-    только parity P2W2C2; denoise-модель отсутствует; FFmpeg MP3 измерен.
+    (INT8) + 4P топологии (C=4, T=1/2/4); parity после v4 INT8 7/7,
+    FP32 7/7, R1 5/5. 6P/8P при измеренных окнах отклонены admission
+    (SKIP-строки; 8P выше максимальной оценки v4); FP32 4P — только parity
+    P2W2C2; denoise-модель отсутствует; FFmpeg MP3 измерен.
     Профили: Optimal P1W2C2T4 подтверждён, Productive-кандидат INT8
     P1W4C4T2; политика пресетов — G6.10 (R7).
 

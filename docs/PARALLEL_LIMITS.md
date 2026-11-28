@@ -117,7 +117,7 @@ RAM-ограничение) — потолок W=4 этих формул НЕ п
   - **swap НЕ кредитуется** (recheck B1): свободный swap — не свободная
     физическая RAM; выгрузка требует I/O и времени. `vm.swapusage`
     снимается для диагностики/guard-а, в сумму не входит;
-  - давление `kern.memorystatus_vm_pressure_level`: Normal — U/2,
+  - давление `kern.memorystatus_vm_pressure_level`: Normal — U (v4),
     Warning — U/4, Critical/Unknown (отказ API) — только free;
   - `RamAdmission.free_at_measurement_mb` = `free_count` на момент замера —
     только диагностика (НЕ гарантия будущего выделения); при отсутствии
