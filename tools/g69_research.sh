@@ -4,11 +4,14 @@
 # системные настройки. При нехватке RAM кейсы помечаются SKIP_RAM.
 #
 #   tools/g69_research.sh gate              # только снимок стенда/admission
-#   tools/g69_research.sh run fast          # fast | fast_int8 | slow | slow_int8
-#   tools/g69_research.sh run-all
+#   tools/g69_research.sh smoke fast_int8   # короткий корпус, P1W1C1T4
+#   tools/g69_research.sh run fast          # базовая матрица группы
+#   tools/g69_research.sh run-all           # базовые матрицы всех групп
+#   (полная/расширенная матрица — через SHTORM_G69_CONFIGS, отдельно)
 #
-# Env (необязательно): SHTORM_TEST_VOICE, SHTORM_G69_REPEATS,
-# SHTORM_G69_CONFIGS, SHTORM_G69_CORPUS, SHTORM_G69_TSV, SHTORM_G69_WARMUP=1.
+# Env: SHTORM_TEST_VOICE, SHTORM_G69_REPEATS, SHTORM_G69_CONFIGS,
+# SHTORM_G69_CORPUS, SHTORM_G69_TSV, SHTORM_G69_WARMUP=1,
+# SHTORM_G69_FOOTPRINT=1, SHTORM_G69_SHUFFLE_SEED.
 set -euo pipefail
 cd "${0:A:h}/.."
 
@@ -25,7 +28,11 @@ fi
 
 run_group() {
   local group="$1" gate="${2:-0}"
-  echo "=== G6.9 $group ${gate:+(gate only)} ==="
+  if [[ "$gate" == "1" ]]; then
+    echo "=== G6.9 $group (gate only) ==="
+  else
+    echo "=== G6.9 $group ==="
+  fi
   SHTORM_G69_GROUP="$group" SHTORM_G69_GATE_ONLY="$gate" \
     cargo test -p pockettts-gui-rust --release --lib real_g69_matrix \
       -- --ignored --nocapture --test-threads=1
@@ -35,15 +42,23 @@ case "${1:-gate}" in
   gate)
     for g in fast fast_int8 slow slow_int8; do run_group "$g" 1; done
     ;;
+  smoke)
+    g="${2:?группа: fast|fast_int8|slow|slow_int8}"
+    SHTORM_G69_CORPUS="$PWD/tests/g69/corpus_ru_short.txt" \
+    SHTORM_G69_CONFIGS="1,1,1,4" SHTORM_G69_REPEATS=1 \
+      run_group "$g" 0
+    ;;
   run)
     g="${2:?группа: fast|fast_int8|slow|slow_int8}"
     run_group "$g" 0
     ;;
   run-all)
+    echo "run-all = только БАЗОВАЯ матрица (11 конфигураций) на группу;"
+    echo "расширенные топологии запускаются отдельно через SHTORM_G69_CONFIGS."
     for g in fast fast_int8 slow slow_int8; do run_group "$g" 0; done
     ;;
   *)
-    echo "usage: $0 gate|run <group>|run-all" >&2
+    echo "usage: $0 gate|smoke <group>|run <group>|run-all" >&2
     exit 2
     ;;
 esac
