@@ -4384,19 +4384,26 @@ mod tests {
                 Err(_) => continue,
             };
             let text = String::from_utf8_lossy(&out.stdout);
-            let Some(idx) = text.find("Footprint:") else {
-                continue;
+            let parse_after = |key: &str| -> u64 {
+                let Some(idx) = text.find(key) else { return 0 };
+                let rest = &text[idx + key.len()..];
+                let mut it = rest.split_whitespace();
+                let value = it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                let unit = it.next().unwrap_or("");
+                match unit {
+                    "KB" => (value / 1024.0) as u64,
+                    "MB" => value as u64,
+                    "GB" => (value * 1024.0) as u64,
+                    _ => 0,
+                }
             };
-            let rest = &text[idx + "Footprint:".len()..];
-            let mut it = rest.split_whitespace();
-            let value = it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-            let unit = it.next().unwrap_or("");
-            sum += match unit {
-                "KB" => (value / 1024.0) as u64,
-                "MB" => value as u64,
-                "GB" => (value * 1024.0) as u64,
-                _ => 0,
-            };
+            // «Footprint:» — текущий phys_footprint; в подробном выводе
+            // есть phys_footprint_peak (нативный пик). Берём максимум —
+            // RSS при этом остаётся отдельной (не уникальной физической)
+            // метрикой: shared/clean pages в footprint не удваиваются.
+            let current = parse_after("Footprint:");
+            let peak = parse_after("phys_footprint_peak:");
+            sum += current.max(peak);
         }
         sum
     }
@@ -4654,6 +4661,14 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
         std::fs::create_dir_all(&src).unwrap();
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(src.join("f0.txt"), &ctx.text).unwrap();
+        // Формат/денойз — для отдельных overhead-замеров (по умолчанию
+        // WAV/off, как в основной матрице).
+        let format = match std::env::var("SHTORM_G69_FORMAT").as_deref() {
+            Ok("mp3") => OutputFormatChoice::Mp3,
+            Ok("opus") => OutputFormatChoice::Opus,
+            _ => OutputFormatChoice::Wav,
+        };
+        let denoise = std::env::var("SHTORM_G69_DENOISE").as_deref() == Ok("1");
         let mut s = GuiSettings {
             model: ctx.model,
             onnx_base: ctx.onnx_base.display().to_string(),
@@ -4662,7 +4677,10 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
             seed: 42,
             threads: t,
             out_dir: out.display().to_string(),
-            format: OutputFormatChoice::Wav,
+            format,
+            denoise,
+            ffmpeg_path: std::env::var("SHTORM_G69_FFMPEG")
+                .unwrap_or_else(|_| "/opt/local/bin/ffmpeg".into()),
             chunk_log: true,
             ..Default::default()
         };
@@ -4773,13 +4791,38 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
         let chunks_total = report
             .map(|r| r.files.iter().map(|f| f.chunks_total).sum::<usize>())
             .unwrap_or(0);
-        let wav = out.join("f0.wav");
-        let wav_bytes = std::fs::read(&wav).ok();
-        let (audio_s, rate, channels, bits) = wav_bytes
-            .as_deref()
-            .and_then(g69_wav_data)
-            .map(|(a, r, ch, b, _)| (a, r, ch, b))
-            .unwrap_or((0.0, 0, 0, 0));
+        let media = out.join(format!("f0.{}", format.extension_str()));
+        let wav_bytes = std::fs::read(&media).ok();
+        let (audio_s, rate, channels, bits) = if format == OutputFormatChoice::Wav {
+            wav_bytes
+                .as_deref()
+                .and_then(g69_wav_data)
+                .map(|(a, r, ch, b, _)| (a, r, ch, b))
+                .unwrap_or((0.0, 0, 0, 0))
+        } else {
+            // MP3/Opus: длительность через ffprobe (для RTF); физические
+            // параметры контейнера не WAV — rate/ch/bits = 0.
+            let dur = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=nw=1:nk=1",
+                ])
+                .arg(&media)
+                .output()
+                .ok()
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                })
+                .unwrap_or(0.0);
+            (dur, 0, 0, 0)
+        };
         let latency = g69_chunk_latency_ms(&out.join("f0_log.txt"));
         let rtf = if audio_s > 0.0 { wall / audio_s } else { -1.0 };
         let admission_late = res.summary.contains("Недостаточно оперативной памяти");
@@ -5527,7 +5570,13 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
         let mut outputs: Vec<(&str, Vec<u8>)> = Vec::new();
         let mut saw_p1 = false;
         let mut saw_multi = false;
+        let only = std::env::var("SHTORM_PARITY_ONLY").ok();
         for (tag, p, w, c, t) in cases {
+            if let Some(sel) = only.as_deref() {
+                if sel != tag {
+                    continue;
+                }
+            }
             let d = tmpdir(&format!("g68_rules_{tag}"));
             let src = d.join("src");
             let out = d.join("out");
