@@ -25,7 +25,7 @@ smoke совпал с прежним эталоном побитово (см. §
 |---|---|---|---|---|
 | **R1** High | `0ba3a39` | `execute_batch_hybrid` загружает `char_rules` и передаёт их в `pipeline_options` диспетчера; child правила повторно не применяет | `real_g68_char_rules_parity_p1_p2`: P1 428 924 / P2 484 124 байта; SHA `885a2ecf…` / `1462600e…` (review) | P1W2C1 / P1W2C2 / P2W1C2 — 428 924 байта, SHA `885a2ecf387fc38820b2a952bada70c52aa5ddac4bd93dee5e9d1b221ae51b0f` (real, INT8) |
 | **R2** High | `dfe4c30`, `35655f6` | purgeable и speculative не складываются; формула — bounded-эвристика (B1, §2.1) | свойство модели: purgeable менял результат | `purgeable_is_never_double_counted` |
-| **R3** Med | `dfe4c30`, `35655f6` | B1: верхняя граница пересечения + haircut/guard, нижняя граница L, swap НЕ кредитуется, `guaranteed_mb`, fallback `min(total/2, 4096)`; кэш + TTL; real-режим для тестов | — | `available_model_pressure_and_swap_policy`, `heuristic_bounds_and_distribution_counterexample`, `ram_unknown_uses_conservative_fallback` |
+| **R3** Med | `dfe4c30`, `35655f6` | B1: верхняя граница пересечения + haircut/guard, нижняя граница L, swap НЕ кредитуется, `free_at_measurement_mb`, fallback `min(total/2, 4096)`; кэш + TTL; real-режим для тестов | — | `available_model_pressure_and_swap_policy`, `heuristic_bounds_and_distribution_counterexample`, `ram_unknown_uses_conservative_fallback` |
 | **R4** Med | `0ba3a39` | preflight проверяет РОВНО запрошенную конфигурацию, некорректную отвергает явно; исполняется та же конфигурация | код: preflight зажимал копию, исполнение — исходную | `preflight_uses_exact_config_and_fake_only_when_active`, `invalid_parallel_config_rejected_explicitly` |
 | **B2** recheck | `ea17546` | parity-кейсы валидны (C≤P×W), не меняются при подготовке, покрытие P1 И P>1, фактические Pocket, свежий замер на кейс (`with_real_measurement`) | бывший P1W2C4 молча зажимался до C2 и считался отдельным кейсом | валидация кейсов + SKIP с точным покрытием (§5.2) |
 | **R5** Med | `58c5684` | проверки «создано 8 воркеров» и «задачи распределялись» разделены; потери/дубли/порядок не ослаблены | 1 падение / 13 полных прогонов | 6 полных прогонов (debug/release) — 0 падений |
@@ -88,18 +88,24 @@ available = free_count             // Critical или Unknown (отказ API)
   1500 МиБ НЕ объявляется доказательством покрытия ошибки.
 - dirty file-backed страницы могут требовать writeback — это входит в
   запас (haircut).
-- `free_count` — гарантированная часть (`RamAdmission.guaranteed_mb`);
-  GUI/отказ показывают «оценка» и «гарантированно свободно» раздельно.
+- `free_count` — только диагностика «свободно на момент замера»
+  (`RamAdmission.free_at_measurement_mb: Option<u64>`); это НЕ гарантия
+  будущего выделения. Если замера не было (fallback/подмена/synthetic
+  caps), свободная часть НЕ показывается числом. GUI/отказ разделяют
+  «оценку» и «свободно на момент замера».
 - `purgeable_count` не складывается (резидентные страницы уже в
   active/inactive — R2); `speculative_count` уже в free (SDK);
   compressor занят чужими данными.
 - **Swap в сумму не входит:** свободный swap — не свободная физическая
   RAM; выгрузка anonymous-страниц требует I/O и времени, а текущий
   `xsu_avail` ничего не говорит об устойчивой пропускной способности.
-  `vm.swapusage` снимается для диагностики и guard-а, но кредита не даёт
+  `vm.swapusage` снимается ТОЛЬКО для диагностики (в сумме и guard-е не
+  участвует), кредита не даёт
   (в отличие от первой редакции B — удалено по требованию ревью).
 - Fallback при отказе API: `min(total_ram/2, 4096 МиБ)`; раздельных
-  данных нет — `guaranteed_mb == available_mb`, `measured=false`.
+  данных нет — `free_at_measurement_mb = None`, `measured=false`,
+  `short_line` пишет «свободная часть неизвестна» (B-final: без ложного
+  «свободно N ГБ» при отсутствии замера).
 - Кэш: N и объём RAM — `OnceLock`; динамическая оценка — TTL 1.5 с;
   `detect_fresh()` перед запуском — без кэша. Real-тесты используют
   thread-local режим `with_real_measurement()`: detect/detect_fresh
@@ -121,7 +127,7 @@ warning, `free` 0.3–0.6 ГиБ, U ≈ 2.0–2.1 ГиБ → оценка 0.7–
 
 - **B1:** верхняя граница пересечения больше не называется доступной
   file-backed памятью; добавлены L/U, haircut, guard Warning/Critical/
-  Unknown, раздельные «оценка/гарантированно свободно»; swap-кредит
+  Unknown, раздельные «оценка/свободно на момент замера»; swap-кредит
   удалён; добавлены контрпример и тесты политики. Комментарий про
   Unknown приведён к коду (free only).
 - **B2:** parity-кейсы валидируются (C ≤ P×W и др.) и не меняются при
@@ -137,6 +143,39 @@ warning, `free` 0.3–0.6 ГиБ, U ≈ 2.0–2.1 ГиБ → оценка 0.7–
   join reader-потока только после подтверждения, иначе отсоединение с
   логом; Drop — ограниченное ожидание. Остаточная граница (unkillable/
   D-state) документирована.
+
+### 2.1b B-final — завершающие исправления условной приёмки B
+
+**B-final 1 (диагностика RAM).** `RamAdmission.guaranteed_mb` заменён на
+`free_at_measurement_mb: Option<u64>`: это `free_count` НА МОМЕНТ ЗАМЕРА,
+только диагностика, не гарантия будущего выделения.
+
+- Fallback при отказе API: `free_at_measurement_mb = None`
+  (`measured=false`) — `short_line` пишет «свободная часть неизвестна»,
+  а не «гарантированно свободно 4 ГиБ»; admission не менялся.
+- Synthetic override/подставные caps: замера нет → `None`; в строке
+  «свободная часть не измерялась», без числового free.
+- Реальный замер: «свободно на момент замера X» (не «гарантированно»),
+  в отказе — «это не гарантия будущего выделения».
+- `vm.swapusage` снимается ТОЛЬКО для диагностики (в сумме и guard-е не
+  участвует) — комментарии приведены в соответствие.
+- Тесты: fallback/override не показывают ложного free-числа, реальный
+  замер показывает «на момент замера», admission не изменён.
+- Uniqueness parity-кейсов проверяется по `(P,W,C,T)`, а не только по
+  тегу.
+
+**B-final 2 (bounded shutdown).** Блокирующий `Child::wait()` после kill
+удалён из chunkpipe полностью (включая init-failure, startup timeout,
+send-failure, watchdog и shutdown_all): используется `poll_exit` —
+ограниченный polling `try_wait` (2 с), никакого wait без подтверждения
+выхода. `kill_and_reap` возвращает false при неподтверждённом выходе —
+процесс НЕ считается reaped и не входит в `children_reaped`; пишется
+предупреждение об остаточной границе. Reader-поток join'ится через
+`join_bounded_detached` (is_finished + 2 с), иначе отсоединяется с логом.
+`ChildProc::Drop` — тот же ограниченный polling. Тест `poll_exit`:
+живой процесс → None без блокировки, после kill → статус, уже вышедший
+процесс (код 7) → статус. Прямое владение `Child`, kill по сохранённому
+PID не используется; IPC не рефакторился.
 
 ### 2.2 R1 — почему char_rules терялись и почему фикс минимален
 
@@ -224,17 +263,17 @@ R20/R21 сценарии, R24 опасный killer). Новые тесты в G
 |---|---|
 | `cargo fmt --check` | чисто |
 | `cargo clippy --all-targets` | 0 предупреждений |
-| `cargo test --workspace` (debug) | **357 passed / 0 failed / 21 ignored** |
-| `cargo test --workspace --release` | **357 passed / 0 failed / 21 ignored** |
+| `cargo test --workspace` (debug) | **358 passed / 0 failed / 21 ignored** |
+| `cargo test --workspace --release` | **358 passed / 0 failed / 21 ignored** |
 | `cargo build --release` | успешно |
 
 Ignored — 18 прежних тяжёлых real/fake-батарей + 2 review-теста + FP32
-parity. «357 passed» не выдаётся за доказательство ignored-тестов:
+parity. «358 passed» не выдаётся за доказательство ignored-тестов:
 реальные прогоны — §5.2–5.4. Новые тесты повторного ревью:
 `heuristic_bounds_and_distribution_counterexample`,
 `available_model_pressure_and_swap_policy`,
-`protocol_worker_limit_is_consistent_with_validation` и обновлённые
-parity/R1-harness.
+`protocol_worker_limit_is_consistent_with_validation`, `poll_exit_is_bounded_and_reaps`
+и обновлённые parity/R1-harness/диагностика free-at-measurement.
 
 ### 5.2 Реальный production-паритет (execute_batch, не CLI)
 
@@ -397,7 +436,7 @@ cargo test -p pockettts-gui-rust --release --lib \
 Findings review закрыты адресными изменениями; повторное ревью B1/B2
 устранено: RAM-модель больше не выдаёт верхнюю границу пересечения за
 доступную память (явная эвристика с haircut/guard, доказанная нижняя
-граница, без swap-кредита, раздельные «оценка/гарантированно свободно»),
+граница, без swap-кредита, раздельные «оценка/свободно на момент замера»),
 parity-харнесс требует валидных неизменных кейсов и покрытия P1/P>1 и
 делает свежий замер на каждый запуск. R11 согласован с входной
 валидацией; shutdown_all не считает процесс завершённым при ошибке

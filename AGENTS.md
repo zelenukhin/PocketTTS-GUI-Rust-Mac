@@ -108,7 +108,7 @@ macOS-кода удалена (198ac30). Оперативное состояни
   `U=min(inactive, external)` (НЕ фактическое пересечение; есть и
   доказуемая нижняя L), кредит `U/2` (Normal) / `U/4` (Warning) / 0
   (Critical/Unknown), swap НЕ кредитуется; purgeable/speculative не
-  складываются; `guaranteed_mb`=free; Windows — GlobalMemoryStatusEx),
+  складываются; `free_at_measurement_mb` — только диагностика; Windows —\n  GlobalMemoryStatusEx),
   кэш статики и RAM ~1.5 с, чистые клампы/инварианты P ≤ N, W ≤ floor(N/P),
   C ≤ P×W, T ≤ 16, протокольный MAX_IPC_WORKERS=256 входит в W-диапазоны,
   оценки RAM 1100/700 МиБ на Pocket + резерв 1500 МиБ, `ram_admission`

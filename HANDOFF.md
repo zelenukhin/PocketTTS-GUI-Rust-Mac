@@ -18,7 +18,7 @@ Untracked-артефакты (в Git не добавлять): `.zcode/`, `logs/
 
 **Состояние (2026-11-28, G6.8-FIX, контрольная точка B).** `cargo fmt`
 чист; `cargo clippy --all-targets` — 0 предупреждений; `cargo test
---workspace` — **357 прошли / 0 упали** (debug и release; 21 ignored —
+--workspace` — **358 прошли / 0 упали** (debug и release; 21 ignored —
 тяжёлые real/fake-батареи; 6 полных прогонов подряд без падений).
 Исторический production-паритет INT8 (модель допуска v2) подтверждён
 побайтово на 3 валидных конфигурациях (734 924 байта, SHA `ec371975…`);
@@ -38,7 +38,7 @@ Critical/Unknown; swap НЕ кредитуется; purgeable/speculative не
 складываются; доказанная нижняя граница L документирована, но не
 обещается; fallback min(total/2, 4096)) и жёсткий RAM-допуск перед
 запуском (planned_pockets × 1100/700 МиБ + резерв 1500 МиБ ≤ оценки;
-отказ — с числами и «гарантированно свободно», настройки не подменяются).
+отказ — с числами и «свободно на момент замера», настройки не подменяются).
 Историческая матрица M1 (старая формула, Fast FP32): P1W2C2T4,
 P3W1C3T2, P4W1C4T2, P2W1C2T2, включая мультипроцесс — сохранена в
 `docs/PARALLEL_LIMITS.md` §8.3 с пометкой. Под новой моделью в этой
@@ -67,7 +67,7 @@ fast/slow, WAV/MP3/Opus, P>1 с реальными дочерними, отме�
 ```bash
 cd /Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac
 git log --oneline -3 && git status --short
-cargo test --workspace          # ожидается «357 passed; 0 failed; 21 ignored»
+cargo test --workspace          # ожидается «358 passed; 0 failed; 21 ignored»
                                 # (суммарно по всем целям)
 printf 'Съешь же ещё этих мягких французских булок, да выпей чаю. Синтез речи работает.' > /tmp/pockettts_smoke.txt
 export ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib"
@@ -209,7 +209,7 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     выдаётся за пересечение (это верхняя граница U); добавлена
     доказуемая нижняя граница L (часто 0, для допуска не используется);
     допуск — bounded-эвристика free+U/2 (Normal) / free+U/4 (Warning) /
-    free (Critical/Unknown); swap-кредит удалён; `guaranteed_mb`=free в
+    free (Critical/Unknown); swap-кредит удалён; `free_at_measurement_mb`=free в
     GUI/отказе; контрпример с одинаковыми агрегатами и разным
     распределением + тесты pressure/swap/fallback. B2: parity-кейсы
     валидируются (C≤P×W) и не меняются при подготовке; покрытие требует
