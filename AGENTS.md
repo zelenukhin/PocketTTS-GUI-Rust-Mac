@@ -102,13 +102,17 @@ macOS-кода удалена (198ac30). Оперативное состояни
   `overwrite_existing`; G6.8 — ParallelSettings клампятся по реальным
   характеристикам через `hwlimits`, пресеты `preset_*_for(caps)`),
   `hwlimits.rs` (G6.8: ЕДИНАЯ модель аппаратных ограничений P/W/C/T —
-  `HardwareCapabilities::detect` (N = available_parallelism; macOS RAM:
-  sysctl hw.memsize + host_statistics64/HOST_VM_INFO64, страницы
-  free+inactive+purgeable; Windows — GlobalMemoryStatusEx), чистые
-  клампы/инварианты P ≤ N, W ≤ floor(N/P), C ≤ P×W, T ≤ 16, оценки RAM
-  1100/700 МиБ на Pocket + резерв 1500 МиБ, `ram_admission` (жёсткий допуск
-  запуска), диагностика SHTORM_GUI_RAM_ASSUME_MB/MEASURE;
-  docs/PARALLEL_LIMITS.md), `app.rs` (форма, валидация, прогресс/Стоп/статусы,
+  `HardwareCapabilities::detect`/`detect_fresh` (N = available_parallelism;
+  macOS RAM — консервативная модель G6.8-FIX: sysctl hw.memsize +
+  host_statistics64/HOST_VM_INFO64, `free` + ТОЛЬКО file-backed часть
+  inactive (`min(inactive, external)`); purgeable/speculative НЕ
+  складываются (двойной учёт), anonymous inactive не обещается, guard по
+  pressure/swap; Windows — GlobalMemoryStatusEx), кэш статики и RAM
+  ~1.5 с, чистые клампы/инварианты P ≤ N, W ≤ floor(N/P), C ≤ P×W,
+  T ≤ 16, оценки RAM 1100/700 МиБ на Pocket + резерв 1500 МиБ,
+  `ram_admission` (жёсткий допуск запуска, fallback min(total/2, 4096)),
+  диагностика SHTORM_GUI_RAM_ASSUME_MB (production), инъекция caps для
+  тестов; docs/PARALLEL_LIMITS.md), `app.rs` (форма, валидация, прогресс/Стоп/статусы,
   G6.4 — верхняя панель + центральная прокручиваемая форма в жёстком
   слоте content_w (≤1160) + закреплённые кнопки/статус/прогресс и журнал
   с собственной прокруткой и регулируемой высотой; 2 колонки при ширине

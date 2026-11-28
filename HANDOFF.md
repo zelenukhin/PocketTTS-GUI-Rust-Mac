@@ -16,23 +16,31 @@ Untracked-артефакты (в Git не добавлять): `.zcode/`, `logs/
 `out/parallel_bench/`, `out/repeat_*_log.txt`, `out/smoke_g68_*.wav`,
 `research/apple_acceleration/logs/`, `dist/`, `deps/ffmpeg-prebuilt|ffmpeg-build|AppIcon.*`.
 
-**Состояние (2026-11-28, после этапа G6.8).** `cargo fmt` чист;
-`cargo clippy --all-targets` — 0 предупреждений; `cargo test` —
-**340 прошли / 0 упали** (20 ignored — 18 тяжёлых real/fake-батарей +
-2 review-теста G6.8; один флейк нового app-core-теста под нагрузкой —
-R5 в `docs/G68_REVIEW.md`). **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
+**Состояние (2026-11-28, G6.8-FIX, контрольная точка B).** `cargo fmt`
+чист; `cargo clippy --all-targets` — 0 предупреждений; `cargo test
+--workspace` — **355 прошли / 0 упали** (debug и release; 21 ignored —
+тяжёлые real/fake-батареи; 6 полных прогонов подряд без падений).
+Реальный production-паритет INT8 подтверждён побайтово
+(P1W2C1/P1W2C2/P1W2C4/P2W1C2: 734 924 байта, SHA `ec371975…`); R1
+(char_rules, P>1) — GREEN: P1/P2 428 924 байта, SHA `885a2ecf…`;
+FP32-паритет 2 Pocket (3.6 ГиБ) и тяжёлая матрица M1 в этой сессии
+пропущены RAM-допуском (доступно 2.5–3.5 ГиБ, pressure warning) — честный
+пробел, см. `docs/G68_FIX_REPORT.md`. CLI smoke — SHA `49a8ad38…`
+(эталон, семантика синтеза не менялась). Все findings review закрыты,
+кроме R7 (DEFER до G6.10). **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
 допустимые диапазоны определяются реальными характеристиками компьютера
 (P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..16; N — логические ядра ОС);
-на macOS работает оценка доступной RAM (host_statistics64) и жёсткий
-RAM-допуск перед запуском (ровно planned_pockets × 1100/700 МиБ + резерв
+на macOS работает КОНСЕРВАТИВНАЯ оценка доступной RAM (G6.8-FIX:
+host_statistics64 — free + только file-backed inactive + anonymous
+inactive в пределах свободного swap; purgeable/speculative не
+складываются; pressure/swap-guard; fallback min(total/2, 4096)) и жёсткий
+RAM-допуск перед запуском (planned_pockets × 1100/700 МиБ + резерв
 1500 МиБ ≤ доступной; отказ — с числами, настройки не подменяются).
-Реальная матрица M1 (Fast FP32, production execute_batch): выполнены
-P1W2C2T4 (RTF 0.27–0.29), P3W1C3T2 (0.28–0.30), P4W1C4T2 (0.31),
-P2W1C2T2 (0.30–0.31) — включая реальный мультипроцесс; 8-Pocket FP32
-(10.1 ГБ с резервом) на загруженной 16-ГБ машине корректно ОТКАЗАНЫ
-(доступно 5–6.5 ГБ) — полный отчёт `docs/PARALLEL_LIMITS.md`.
-CLI smoke: SHA256 `49a8ad38…` совпал с прежним эталоном (семантика
-синтеза не изменилась).
+Историческая матрица M1 (старая формула, Fast FP32): P1W2C2T4,
+P3W1C3T2, P4W1C4T2, P2W1C2T2, включая мультипроцесс — сохранена в
+`docs/PARALLEL_LIMITS.md` §8.3 с пометкой. Под новой моделью в этой
+сессии матрица не выполнена (машина под нагрузкой); INT8-паритет
+production подтверждён, FP32 2 Pocket — отказ RAM.
 
 **Готов автономный `dist/PocketTTS-GUI-Rust.app`** (1.1 ГБ) и **основной
 формат распространения — `dist/PocketTTS-GUI-Rust-macOS-arm64.dmg`**
@@ -56,7 +64,7 @@ fast/slow, WAV/MP3/Opus, P>1 с реальными дочерними, отме�
 ```bash
 cd /Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac
 git log --oneline -3 && git status --short
-cargo test                      # в сводке ожидается «340 passed; 0 failed»
+cargo test --workspace          # ожидается «355 passed; 0 failed; 21 ignored»
                                 # (суммарно по всем целям)
 printf 'Съешь же ещё этих мягких французских булок, да выпей чаю. Синтез речи работает.' > /tmp/pockettts_smoke.txt
 export ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib"
@@ -172,7 +180,28 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     процесса + пул 8 воркеров, реальная матрица M1 (Fast FP32, включая
     мультипроцесс; 8-Pocket FP32 на загруженной 16-ГБ машине корректно
     отказаны). Полный отчёт — `docs/PARALLEL_LIMITS.md`.
-11. **G6.8 Review (2026-11-28) — контрольная точка A (PR #1).**
+11. **G6.8-FIX (2026-11-28) — контрольная точка B (PR #1).**
+    Закрыты findings review: R1 — char_rules в P>1 каталоге (RED→GREEN на
+    реальных WAV); R20 — отмена перед точкой решения G5.1; R21/R27 —
+    `Stopped` только воркер, `Exiting` — процесс, wait/reap всех своих
+    детей (`children_reaped`), реальный `process_alive` на macOS,
+    безопасный child-death тест без внешнего kill; R22/R19 — listener
+    закрывается после accept (fd больше не течёт), уникальные имена
+    сокетов (pid+время), очистка только своих осевших файлов, sun_path
+    fallback; R2/R3/R9 — консервативная модель RAM (purgeable не
+    складывается, file-backed inactive + swap-кредит, pressure/swap-guard,
+    fallback min(total/2, 4096)), кэш статики/TTL 1.5 с, thread-local
+    инъекция caps вместо process-global env; R4/R10/R23/R25/R11 —
+    preflight=execution, явный отказ некорректной конфигурации, отмена до
+    spawn, fake-обход только при фактическом fake, MAX_IPC_WORKERS=256;
+    R5 — флейк пула 8 снят разделением проверок; R6/R13/R14/R15 — только
+    параллельная секция при загрузке, точный diff в журнал, nested
+    unknown keys round-trip, `.changed()` в ComboBox; R8/R18 — переносимые
+    real-тесты (env), настоящий SHA-256; R16/R26 — диагностика P>1 и
+    мелкие дефекты диспетчера. R7 (профили) — DEFER до G6.10.
+    Отчёт: `docs/G68_FIX_REPORT.md`; коммиты `70d95df..0874db6`.
+    PR не слит; G6.9/G6.10 не начинались.
+12. **G6.8 Review (2026-11-28) — контрольная точка A (PR #1).**
     Baseline `4cf5b5d`, PR-head `3c8a5d1` (+ review-тесты `0e6dd84`);
     независимый аудит — **`docs/G68_REVIEW.md`**. Production-код в review
     не менялся. Ключевые findings: R1 High — каталог P>1 теряет

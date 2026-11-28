@@ -34,12 +34,16 @@ cargo test --workspace                        # 340 тестов, все зел�
 Диапазоны P/W/C/T определяются реальными характеристиками компьютера
 (N = `available_parallelism`, без таблиц процессоров): P 1..=N,
 W 1..=floor(N/P), C 1..=P×W, T 1..=16. Доступная RAM на macOS
-оценивается нативным `host_statistics64(HOST_VM_INFO64)` — free + inactive
-+ purgeable; перед запуском синтеза RAM проверяется повторно, недостаток —
-отказ с точными числами (настройки не подменяются). Детали и формулы —
+оценивается нативным `host_statistics64(HOST_VM_INFO64)` консервативно
+(G6.8-FIX): `free` + только file-backed часть inactive
+(`min(inactive, external)`); purgeable/speculative не складываются,
+anonymous inactive не обещается, pressure/swap — guard. Перед запуском
+синтеза RAM проверяется свежим замером, недостаток — отказ с точными
+числами (настройки не подменяются). Детали и формулы —
 `docs/PARALLEL_LIMITS.md`. Диагностика: `SHTORM_GUI_RAM_ASSUME_MB=<МиБ>`
-(подмена оценки), `SHTORM_GUI_RAM_MEASURE=1` (реальные измерения под
-cargo test). Реальная матрица на этой машине:
+(подмена оценки, production). Real-тесты берут настоящие измерения через
+инъекцию `hwlimits::detect_measured()` (process-global env не нужен).
+Реальная матрица на этой машине:
 
 ```bash
 ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
