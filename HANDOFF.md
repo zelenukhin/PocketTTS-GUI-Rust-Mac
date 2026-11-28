@@ -29,11 +29,15 @@ B1 (модель v3, swap не кредитуется) реальные parity/R
 `docs/G68_FIX_REPORT.md`. CLI smoke — SHA `49a8ad38…`
 (эталон, семантика синтеза не менялась). Все findings review закрыты,
 кроме R7 (DEFER до G6.10). B-final (free-at-measurement, bounded shutdown)
-выполнен; checkpoint B принят условно. **G6.9 — BLOCKED — RAM:** стенд под
-давлением (free 0.04–0.6 ГиБ, pressure warning, swap used ~6.7 ГиБ),
-admission v3 отклоняет все кейсы (0 реальных прогонов); harness/корпус/
-методика готовы — `docs/G69_M1_PARALLEL_RESEARCH.md`,
-`tools/g69_research.sh`. **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
+выполнен; checkpoint B принят условно. **G6.9 — PARTIAL / BLOCKED:** после освобождения стенда (pressure=1,
+swap=0) получены реальные screening-данные: 1 Pocket T=1..4 Fast
+INT8/FP32, T=1/4 Slow INT8/FP32; 2 Pocket Fast INT8/FP32 (P1W2C2 vs
+P2W1C2); 3 Pocket INT8 P1W3C3; parity INT8/FP32/R1 P1↔P>1 (SHA
+`ec371975…`/`bb2991fa…`/`885a2ecf…`). 4–8 Pocket и finalist-статистика
+(медианы/Pareto) не выполнены: admission v3 колеблется 1.6–4.2 ГиБ,
+default P1W2C2T4 проходит не всегда — usability blocker, нужно решение
+по калибровке. Отчёт — `docs/G69_M1_PARALLEL_RESEARCH.md`; harness/
+runner — tools/g69_*.sh, real_g69_matrix. **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
 допустимые диапазоны определяются реальными характеристиками компьютера
 (P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..16; N — логические ядра ОС);
 на macOS работает bounded-эвристика доступной RAM (G6.8-FIX/B1:
@@ -245,16 +249,20 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     приёмки; PR не сливать.**
 
 
-14. **G6.9 Research (2026-11-28) — BLOCKED — RAM (PR #1).**
-    Подготовлены: синтетический корпус `tests/g69/corpus_ru_long.txt`
-    (124 чанка, SHA `541ce2a9…`), production-harness `real_g69_matrix`
-    (execute_batch, 4 группы, TSV wall/audio/RTF/TTFC/RSS/Pocket/swap/
-    pressure, SKIP_RAM без обхода admission), runner
-    `tools/g69_research.sh gate|run|run-all`, методика
-    `docs/G69_M1_PARALLEL_RESEARCH.md`. Gate: 0/11 кейсов проходят
-    RAM-допуск v3 (оценка 0.9–1.1 ГиБ при требуемых 2.1–5.8) — реальные
-    прогоны не выполнялись, RESEARCH READY не объявлялся. Нужно вручную
-    освободить RAM (ориентиры и команды — §5 отчёта); G6.10 не начинать.
+14. **G6.9 Research (2026-11-29) — PARTIAL, checkpoint C не достигнут.**
+    Harness доведён по ревью: per-run pre/post pressure/swap/free,
+    монитор с безопасной отменой своего задания, startup/TTFC/steady,
+    CPU/peak RSS/опциональный footprint, p95 чанков, корректный WAV,
+    run_id/хеши, изоляция «один кейс — процесс» + release памяти,
+    ограниченные повторы без обхода admission. Реальные данные: T-sweep
+    Fast INT8/FP32 (1 Pocket), Slow T=1/4, 2 Pocket INT8/FP32,
+    3 Pocket INT8; parity INT8 (6 конфигураций), FP32 (5), R1 (5) —
+    побайтово, P1 и P>1. 4 Pocket (P1W4/P2W2/P4W1) — SKIP_RAM
+    (3.7 < 4.2 ГиБ), 6/8 — нет. Usability blocker: v3-оценка колеблется
+    1.6–4.2 ГиБ, default P1W2C2T4 проходит не всегда; предложение
+    калибровки в отчёте §6, production не менялся. Finalist-статистика
+    (3+ повтора, медианы, Pareto), физический footprint, denoise/FFmpeg
+    и полный T-sweep Slow — остаются. READY не объявлен.
 
 ## Исследование CoreML/MLX (B1–B5) — завершено 2026-11-15
 

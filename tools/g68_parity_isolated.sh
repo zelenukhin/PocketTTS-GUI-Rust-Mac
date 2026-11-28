@@ -35,8 +35,8 @@ for tag in $tags; do
     log=$(SHTORM_PARITY_ONLY="$tag" cargo test -p pockettts-gui-rust --release --lib \
       "$test_name" -- --ignored --nocapture --test-threads=1 2>&1) || true
     echo "$log" | grep -E "\[[a-z0-9]+/$tag\]|SKIP|ПАРИТЕТ|R1" | tail -3
-    bytes=$(echo "$log" | sed -nE "s/^\[[^]]*\/$tag\] ([0-9]+) байт.*/\1/p" | tail -1)
-    sha=$(echo "$log" | sed -nE "s/^\[[^]]*\/$tag\] .*SHA256 ([0-9a-f]{64}).*/\1/p" | tail -1)
+    bytes=$(echo "$log" | sed -nE "s/^\[([^]]*\/)?$tag\] ([0-9]+) байт.*/\2/p" | tail -1)
+    sha=$(echo "$log" | sed -nE "s/^\[([^]]*\/)?$tag\] .*SHA256 ([0-9a-f]{64}).*/\2/p" | tail -1)
     [[ -n "$bytes" && -n "$sha" ]] && break
     sleep 5
   done

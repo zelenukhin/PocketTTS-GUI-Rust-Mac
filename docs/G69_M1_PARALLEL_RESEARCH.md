@@ -1,240 +1,212 @@
-# G6.9 — исследование параллелизма на M1 16 GiB
+# G6.9 — исследование параллелизма P/W/C/T на M1 16 GiB
 
-**Статус: BLOCKED — RAM.** Исследование не объявляется READY: на текущем
-стенде RAM-допуск v3 отклоняет все кейсы (0 реальных прогонов), поэтому
-измеримых результатов G6.9 нет. Ниже — точная диагностика, готовая
-методика, harness и команды возобновления.
+**Статус: PARTIAL — checkpoint C НЕ достигнут (BLOCKED по полноте).**
+Реальные измерения получены (1/2/3 Pocket, четыре группы, parity P1↔P>1),
+но нет повторной статистики/медиан/разброса/Pareto, топологий 4–8 Pocket
+и части обязательных измерений. READY не объявляется; G6.10 не начинался.
+Production-политика RAM admission не менялась.
 
-Дата снимка: 2026-11-28. PR #1, ветка
-`task/g68-review-g69-research-g610-profiles`. G6.10 не начинался.
+Дата: 2026-11-29. PR #1, ветка
+`task/g68-review-g69-research-g610-profiles`.
 
 ---
 
-## 1. Стенд
+## 1. Итог
+
+- Production `execute_batch` (не CLI-копии), корпус
+  `tests/g69/corpus_ru_long.txt` — 124 чанка, ~7.3–7.6 мин аудио на
+  прогон, SHA256 `541ce2a917ea845d6e2ab174f1d257166739ed4f15f8915b3851fbfa8d0494f6`;
+  голос `Microsoft Brian.wav` SHA256 `ef3f3870…`; seed 42, max_tokens 40,
+  Standard, денойз off. Один кейс — один процесс (свежий замер RAM).
+- Измерены все T=1..4 для Fast INT8/FP32 (1 Pocket), T=1/4 для Slow
+  INT8/FP32; 2 Pocket (P1W2C2 и P2W1C2) для Fast INT8/FP32; 3 Pocket
+  P1W3C3 для Fast INT8.
+- **Parity P1↔P>1 под v3 подтверждён реально:** INT8 — 6 конфигураций,
+  SHA `ec371975…`; FP32 — 5 конфигураций, SHA `bb2991fa…`; R1
+  (char_rules) — 5 конфигураций, SHA `885a2ecf…`. В каждом наборе есть
+  P1 и P>1, изменения W/C.
+- 4 Pocket (P1W4/P2W2/P4W1) не допущены RAM-допуском (оценка 3.7 ГиБ <
+  4.2); 6/8 Pocket — недоступны. Admission v3 на чистом стенде
+  колебался 1.6–4.2 ГиБ из-за file cache/free — default P1W2C2T4
+  проходит не всегда (usability blocker, §6).
+- Screening — 1 валидный прогон на кейс; медианы/разброс/Pareto не
+  построены. Это осознанно не выдаётся за finalist-статистику.
+
+## 2. Стенд
 
 | Параметр | Значение |
 |---|---|
-| Модель | MacBook Air `MacBookAir10,1`, Apple M1 |
-| CPU | 8 логических: 4 P + 4 E (`hw.perflevel0/1.logicalcpu`) |
-| RAM | 16 777 216 КиБ = 16 ГиБ (`hw.memsize`) |
+| MacBook Air `MacBookAir10,1`, Apple M1 | 8 лог. (4P+4E), 16 ГиБ |
 | ОС | macOS 13.7.8 (22H730) |
-| Питание | AC Power, батарея 80%, «not charging» |
-| Thermal | `pmset -g therm`: предупреждений нет (на момент снимка) |
-| ORT | `libonnxruntime.1.23.2.dylib` (симлинк в `deps/onnxruntime/lib`) |
-| Rust | stable (workspace rust-version 1.85) |
-| Модели | `models/ru-v2-fast|slow`: FP32 main 288 МБ, INT8 main 72 МБ, flow 37/9.5 МБ, decoder 39/22 МБ, encoder 37 МБ, conditioner 16 МБ |
-| Голос | `/Volumes/T7/Temp/models/Microsoft Brian.wav`, SHA256 `ef3f3870de15f7df32c78400a74b033d1aeebff7ddfe02f51c749a856963322f` (файл не публикуется) |
-| Корпус | `tests/g69/corpus_ru_long.txt` — синтетический (220→60 предложений), **124 чанка** по production-плану, 11 904 байта, SHA256 `541ce2a917ea845d6e2ab174f1d257166739ed4f15f8915b3851fbfa8d0494f6` |
-| Короткий корпус | `tests/g69/corpus_ru_short.txt`, 12 предложений, 2 366 байт, SHA256 `9b6c8c91…` |
+| Питание/thermal | AC, 80%, `pmset -g therm` без предупреждений (pre/post) |
+| ORT | `libonnxruntime.1.23.2.dylib` |
+| Модели | `models/ru-v2-fast|slow`, FP32/INT8 |
+| Корпус | 124 чанка, 11 904 байта |
+| Фоновые процессы | не убивались; pressure=1 (normal), swap total/used = 0 |
 
-Корпус сгенерирован детерминированно из собственных шаблонов (не чужие
-тексты), поэтому может публиковаться; голос и модели — только локально.
+## 3. Harness (замечания ревью)
 
----
+- per-run pre/post pressure/swap/free/available + max/min; монитор 1 Гц с
+  безопасной отменой СВОЕГО задания при critical pressure, available
+  <300 МиБ или росте swap >2 ГиБ; сторонние процессы не трогаются.
+- startup (BatchWorkersReady), TTFC (FileProgress done=1, оба
+  production-пути), steady; CPU по CPU-времени дерева; peak RSS дерева;
+  опциональный физический footprint; p95/median/max латентности чанков
+  из production-журнала; корректный разбор WAV fmt/data (24 кГц PCM16).
+- Admission-отказ внутри execute_batch → SKIP_RAM; WARMUP_FAILED не
+  маскируется; ошибки записи TSV не глотаются; run_id, corpus/voice/
+  model SHA256, план чанков, порядок.
+- Изоляция памяти: один кейс/parity-кейс — отдельный процесс
+  (`SHTORM_G69_ONLY`, `SHTORM_PARITY_ONLY`), `release_process_memory`
+  (malloc_zone_pressure_relief, macOS, только тесты); ограниченные
+  повторы при SKIP_RAM (не бесконечно, admission не обходится).
+- Синтетический тест метрик (WAV/p95/shuffle) — без моделей и RAM.
 
-## 2. Gate: почему BLOCKED
+## 4. Результаты
 
-Снимки `vm_stat` / `vm.swapusage` / `kern.memorystatus_vm_pressure_level`
-в этой сессии (сторонняя нагрузка, ничего не убивалось):
+Компактный обезличенный TSV всех валидных прогонов: `docs/G69_RESULTS.tsv`
+(18 строк; пути/логи не публикуются).
 
-| Момент | free | inactive | external | pressure | swap used / free | оценка v3 |
+### 4.1 Fast INT8, 1 Pocket
+
+| T | wall, c | audio, c | RTF | TTFC, c | CPU | peak RSS, МиБ | p95, мс |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 137.7 | 443.7 | 0.310 | 9.04 | 0.90 | 988 | 1820 |
+| 2 | 102.5 | 446.3 | 0.230 | 2.98 | 1.39 | 1222 | 1350 |
+| 3 | 81.5 | 442.7 | 0.184 | 2.24 | 1.75 | 1198 | 1010 |
+| 4 | 84.1 | 446.3 | 0.188 | 2.46 | 1.98 | 1101 | 1040 |
+
+### 4.2 Fast FP32, 1 Pocket
+
+| T | wall, c | audio, c | RTF | TTFC, c | CPU | peak RSS, МиБ | p95, мс |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 193.4 | 435.5 | 0.444 | 3.84 | 0.96 | 1406 | 2730 |
+| 2 | 139.1 | 434.6 | 0.320 | 2.97 | 1.65 | 1418 | 1620 |
+| 3 | 144.6 | 435.2 | 0.332 | 2.58 | 2.07 | 1425 | 1840 |
+| 4 | 141.1 | 434.6 | 0.325 | 2.91 | 2.52 | 1424 | 1720 |
+
+### 4.3 Slow INT8/FP32, 1 Pocket (лидеры)
+
+| Группа | T | wall, c | audio, c | RTF | TTFC, c | CPU | peak RSS, МиБ | p95, мс |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Slow INT8 | 1 | 119.8 | 455.7 | 0.263 | 3.17 | 0.99 | 1576 | 1410 |
+| Slow INT8 | 4 | 102.6 | 453.3 | 0.226 | 2.35 | 1.84 | 1493 | 1280 |
+| Slow FP32 | 1 | 206.0 | 450.7 | 0.457 | 4.10 | 0.99 | 1693 | 2520 |
+| Slow FP32 | 4 | 154.6 | 450.7 | 0.343 | 2.93 | 2.35 | 1477 | 1830 |
+
+### 4.4 Мультипокет (Fast, 2–3 Pocket)
+
+| Группа | P | W | C | T | Pocket | wall, c | RTF | TTFC, c | CPU | peak RSS, МиБ | p95, мс |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| INT8 | 1 | 2 | 2 | 2 | 2 | 68.2 | 0.153 | 3.06 | 2.94 | 1832 | 1710 |
+| INT8 | 1 | 2 | 2 | 4 | 2 | 70.0 | 0.157 | 3.29 | 3.93 | 1927 | 1710 |
+| INT8 | 2 | 1 | 2 | 2 | 2 | 74.0 | 0.166 | 3.61 | 0.01* | 2244 | 1850 |
+| INT8 | 1 | 3 | 3 | 2 | 3 | 54.0 | 0.121 | 4.15 | 4.34 | 2164 | 1910 |
+| FP32 | 1 | 2 | 2 | 2 | 2 | 120.5 | 0.277 | 4.54 | 3.22 | 2460 | 2840 |
+| FP32 | 2 | 1 | 2 | 2 | 2 | 120.5 | 0.277 | 4.85 | 0.01* | 2416 | 2810 |
+
+\* CPU для P>1 занижен: дочерние процессы завершаются до финального
+сэмпла CPU-времени дерева (RSS при этом снимался во время прогона).
+4 Pocket (P1W4/P2W2/P4W1) — SKIP_RAM (оценка 3.7 ГиБ < 4.2), 6/8 — нет.
+
+### 4.5 Parity и R1 (production execute_batch, один кейс на процесс)
+
+| Набор | Конфигурации | Файл | SHA256 |
+|---|---|---:|---|
+| INT8 P/W/C | P1W1C1, P1W2C1, P1W2C2, P1W3C3, P2W1C1, P2W1C2 (T=2) | 734 924 | `ec371975fcf9fcbfb3dd8104e17870dec7edcdf99dfb93eec499448d9358636a` |
+| FP32 P/W/C | P1W1C1, P1W2C1, P1W2C2, P2W1C1, P2W1C2 (T=2) | 702 764 | `bb2991fa98f5be467d58031d8567402d72b6551f34a77da34f74af0fe1b30a64` |
+| R1 char_rules INT8 | P1W1C1, P1W2C2, P1W3C3, P2W1C1, P2W1C2 (T=2) | 428 924 | `885a2ecf387fc38820b2a952bada70c52aa5ddac4bd93dee5e9d1b221ae51b0f` |
+
+В каждом наборе есть P1 и P>1, изменения W и C; WAV побайтово равны.
+R1 RED (v2) — P2 484 124 байта `1462600e…`; GREEN под v3 — 428 924
+байта с правилами. TSV: `out/g69/parity_{int8,fp32,rules}.tsv`.
+
+## 5. Анализ (screening, 1 прогон на кейс)
+
+- INT8 1P: T=3 — лучший RTF 0.184 (T=4 0.188, T=1 0.310). T=1 TTFC 9.0 c
+  против 2.2–3.0 c — первый прогон серии (холодный старт: startup 1.78
+  против 0.46–0.52 c), не finalist-эффект.
+- FP32 1P: T=2 лучший RTF 0.320 (T=3/4 ~0.33, T=1 0.444). CPU растёт с T
+  (0.96→2.52), RSS почти не меняется (~1.4 ГиБ).
+- 2P INT8: RTF 0.153 (P1W2C2T2) — лучше 1P; P1W2 быстрее P2W1 на ~8%
+  (0.153 vs 0.166) — IPC-надбавка видна, но невелика. 3P INT8 — RTF
+  0.121, RSS 2.16 ГиБ; масштабирование до 3 Pocket работает.
+- FP32 2P: RTF 0.277 (лучше 1P 0.320); P1W2 и P2W1 равны (120.5 c).
+- RSS 1P: INT8 1.0–1.2 ГиБ, FP32 1.4 ГиБ; 2P: 1.8–2.5 ГиБ. Оценки
+  1100/700 МиБ + резерв 1500 консервативны относительно RSS.
+- Медианы/разброс: нет (1 прогон). Pareto: не строился.
+
+## 6. Usability blocker: нестабильный RAM admission v3
+
+На чистом стенде (normal pressure, swap 0) оценка v3 (`free + U/2`)
+колебалась **1.6–4.2 ГиБ** в зависимости от file cache/free:
+
+| Состояние | free | inactive | external | U/2 | оценка | memory_pressure |
 |---|---:|---:|---:|---:|---:|---:|
-| до B-final | 28 МиБ | 2.89 ГиБ | 1.99 ГиБ | 2 (warning) | 6.7 / 0.43 ГиБ | ≈0.5 ГиБ |
-| после B-final | 640 МиБ | 3.0 ГиБ | 1.7 ГиБ | 2 | 6.69 / 0.47 ГиБ | ≈1.08 ГиБ |
-| повторно | 38 МиБ | 3.06 ГиБ | 1.67 ГиБ | 2 | 6.77 / 0.39 ГиБ | ≈0.9 ГиБ |
+| idle после reboot | 1.46 ГиБ | 4.14 | 3.32 | 1.66 | 3.12 | 63% |
+| idle после серии | 1.98 ГиБ | 3.64 | 3.37 | 1.68 | 3.70 | 60% |
+| низкое окно | 1.1 ГиБ | 4.3 | 3.2 | 1.6 | 2.7 | 63% |
 
-Модель v3: `available = free + U/4` при warning, `U = min(inactive,
-external)` (bounded-эвристика, swap не кредитуется). Admission:
+Default «Оптимальный» P1W2C2T4 = 2 Pocket INT8 требует 2.8 ГиБ: проходит
+при оценке ≥2.8 (окна 3.1–4.2), отказывает при 1.6–2.7. P1W1 проходит
+всегда. То есть отказ не «доказанно ложный», но **поведение admission
+недетерминировано** для штатного профиля на 16-ГиБ M1 — пользователь
+может получить отказ без изменения настроек.
 
-- 1 Pocket FP32: требуется 2.5 ГиБ; 1 Pocket INT8: 2.1 ГиБ;
-- 2 Pocket INT8: 2.8 ГиБ; 2 Pocket FP32: 3.6 ГиБ; 3–4 Pocket: 3.5–5.8 ГиБ.
+Сравнение с Activity Monitor: macOS учитывает Cached Files (~3.2–3.4 ГиБ)
+как доступные (free + cached ≈4.3–5.4 ГиБ), v3 кредитует только половину
+`min(inactive, external)` (1.6–1.7 ГиБ) + free. Отсюда разрыв.
 
-При оценке 0.9–1.1 ГиБ **ни один** кейс матрицы не проходит — включая
-самую лёгкую конфигурацию. Gate-прогон (без синтеза) по всем четырём
-группам: `valid=true`, `fits=false` для всех 11 базовых кейсов; TSV —
-`out/g69/gate_fast.tsv`, `gate_fast_int8.tsv`, `gate_slow.tsv`,
-`gate_slow_int8.tsv` (артефакты, в Git не добавляются).
+**Предложение калибровки (на согласование; production не менялся):**
+1. При Normal кредитовать file cache устойчивее: `free + min(inactive,
+   external)` (вместо `U/2`) либо `free + 0.75·external`; сохранить
+   Warning/Critical/Unknown guard, резерв 1500 МиБ и монитор. На типичном
+   окне это даёт 4.3–5.4 ГиБ и стабильно допускает default; риск
+   переоценки ограничивается резервом и отменой по pressure.
+2. Либо UX-минимизация без смены политики: при отказе с малым дефицитом
+   (<15%) повторный замер через 2–3 с и повторная попытка/подсказка
+   «повторите через минуту» (free растёт после вытеснения кэша).
+Решение — за ревью; самостоятельно коэффициенты не менял (B1).
 
-Реальные прогоны, выполненные ранее в G6.8 (модель допуска v2),
-относятся к **другой** политике admission и не являются результатами
-G6.9: под v3 они не воспроизводимы на этом стенде. Ноль покрытия нельзя
-выдавать за Research READY.
+## 7. Покрытие и что осталось для READY
 
-**Протокол соблюдён:** пользовательские процессы не убивались/не
-закрывались, swap/компрессия не отключались, `SHTORM_GUI_RAM_ASSUME_MB`/
-инъекции для обхода admission не использовались, коэффициенты 1/2 и 1/4
-не повышались ради тестов. Пользователю предложено вручную освободить
-RAM; ответа/освобождения не последовало — ожидание не бесконечное.
+Выполнено: 1P T=1..4 Fast INT8/FP32; 1P T=1/4 Slow INT8/FP32; 2P Fast
+INT8/FP32 (P1W2C2, P2W1C2); 3P Fast INT8 P1W3C3; parity INT8/FP32/R1
+P1↔P>1; per-run pressure/swap/RSS/p95/TTFC/startup.
 
----
+Не выполнено (блокирует READY):
+- топологии 4 Pocket P1W4/P2W2/P4W1 и 6/8 Pocket (RAM);
+- полный T-sweep Slow (T=2,3) и Slow 2P;
+- finalists: ≥3 валидных повтора в перемешанном порядке, медианы,
+  разброс, Pareto;
+- пиковый физический footprint (footprint-сэмплер есть, не включался);
+- денойз/FFmpeg overhead отдельным scope;
+- thermal во время серии (сейчас pre/post); CPU для P>1 (недосчёт);
+- калибровка admission для стабильного default (решение ревью).
 
-## 3. Что уже готово (harness, отдельные коммиты)
-
-### 3.1 Корпус
-
-`tests/g69/corpus_ru_long.txt` — 124 чанка по production-плану
-(`build_file_tasks`, max_tokens 40) ≈ 12–15 минут аудио на прогон;
-`corpus_ru_short.txt` — для latency. Оба — синтетические, хеши выше.
-
-### 3.2 Production-harness
-
-`crates/gui/src/job.rs`, ignored-тест `real_g69_matrix`:
-
-- реальный `execute_batch` (production-диспетчер/пул, **не** независимые
-  CLI-копии), один прогон за раз;
-- группы `SHTORM_G69_GROUP=fast|fast_int8|slow|slow_int8` (4 группы
-  моделей/точности ТЗ §3);
-- `SHTORM_G69_CONFIGS="P,W,C,T;…"` (иначе базовая матрица из 11 кейсов),
-  `SHTORM_G69_REPEATS` (1 для screening, 3–5 для финалистов),
-  `SHTORM_G69_WARMUP=1` (отдельный прогрев P1W1C1T4, не в матрице),
-  `SHTORM_G69_CORPUS`, `SHTORM_G69_TSV`;
-- `SHTORM_G69_GATE_ONLY=1` — только снимок стенда/план/admission, без
-  синтеза (использован для §2);
-- свежий `detect_fresh()` на каждый прогон (`with_real_measurement`);
-- TSV-колонки: group, precision, P, W, C, T, repeat, status, wall_s,
-  audio_s, rtf, ttfc_s, peak_tree_rss_mb, loaded_pockets, chunks_done,
-  chunks_total, files_completed, admission_available_mb,
-  free_at_measurement_mb, pressure, swap_used_mb, swap_free_mb, summary;
-- `SKIP_RAM` пишется в TSV для не влезающих кейсов (admission не
-  обходится);
-- peak RSS — сэмплер дерева процессов (200 мс, `ps`); это RSS, не
-  физический footprint (shared pages суммируются) — оговорка ниже.
-
-Runner: `tools/g69_research.sh gate|run <group>|run-all`. Скрипт не
-убивает процессы и не меняет системные настройки; требует ORT и голос.
-
----
-
-## 4. Методика (утверждена к исполнению при разблокировке)
-
-### 4.1 Фиксированные параметры
-
-Fast/Slow × FP32/INT8 (4 группы); seed 42; chunking Standard;
-max_tokens 40; денойз выключен; anti-repeat включён; EOS −4/5/3;
-brightness 8 дБ; pause_scale 1.0; paragraph_pause 0.9; формат WAV;
-один и тот же корпус и голос; один тяжёлый прогон за раз; прогрев
-отдельно; порядок групп/конфигураций документируется; фоновые процессы
-не убиваются, фиксируются pressure/swap/thermal до/после.
-
-### 4.2 Матрица (адаптивный screening, не полный перебор)
-
-База для каждого семейства/точности:
-
-- P1W1C1 T=1,2,3,4;
-- P1W2C2 T=1,2,3,4;
-- P2W1C2 T=1,2,4;
-- обязательные «Оптимальный» P1W2C2T4 и «Производительный» P1W4C4T1;
-- лучший ранее измеренный P2W2C4T2/T4 (при наличии RAM).
-
-Сравнение одинакового числа Pocket: 4 Pocket — P1W4, P2W2, P4W1, C4 при
-T=1,2,4; 3 Pocket — P3W1 и P1W3 при T=1,2; 6 Pocket — P1W6, P2W3, P3W2,
-P6W1 при T=1,2; 8 Pocket — P1W8, P2W4, P4W2, P8W1 при T=1,2. Для
-лидеров — C=1,2,4,full. Тяжёлые варианты — по факту RAM; при нехватке
-фиксируется SKIP, а не обход. При показаниях — T=6/8 в пределах 16.
-P4W1C4T2 проверяется отдельно (IPC не считается заведомо медленнее).
-
-### 4.3 Повторы и статистика
-
-Screening — 1–2 повтора; финалисты/контроль — минимум 3 валидных
-(лучше 5 при высокой вариативности). Медиана, min/max или IQR; неудачные
-и отклонённые прогоны не скрываются (status/reason в TSV). «Лучший из
-повторов» не выбирается; прогрев не входит в статистику. Thermal
-throttling контролируется `pmset -g therm`; при предупреждении — пауза и
-повтор с пометкой.
-
-### 4.4 Метрики
-
-Wall time (startup отдельно от steady synthesis), actual audio duration
-по WAV (24 кГц PCM16), throughput audio_s/wall_s, RTF (end-to-end
-отдельно от phase-specific), time-to-first-chunk, загрузка модели,
-CPU utilization, peak RSS дерева (с оговоркой shared pages), swap delta,
-memory pressure, thermal state, p95 latency чанка (из логов чанков),
-reordering stalls (если доступно). **Пиковый физический footprint**
-(compressed/physical footprint, а не сумма RSS) — обязательное измерение
-при доступных ресурсах; текущий harness даёт RSS-оценку и должен быть
-дополнен `footprint`/`vmmap`-сэмплом на пике. Денойз DPDFNet и
-FFmpeg-энкодинг измеряются отдельным согласованным scope (не входят в
-основную матрицу, чтобы не смешивать RTF).
-
----
-
-## 5. Условия разблокировки и команды
-
-Проверка состояния (без синтеза):
+## 8. Команды
 
 ```bash
-cd /Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac
-./tools/g69_research.sh gate
-# смотреть: pressure, free_at_measurement, available и fits по кейсам
-```
-
-Ориентиры (модель v3): для 1 Pocket INT8 нужно `available ≥ 2.1 ГиБ`,
-для 2 Pocket INT8 — `≥ 2.8 ГиБ`, для 2 Pocket FP32 — `≥ 3.6 ГиБ`. При
-warning (U/4) это требует `free` примерно ≥1.6 / ≥2.3 / ≥3.1 ГиБ
-соответственно; при normal (U/2) — примерно вдвое меньше. Освободить
-память можно только вручную (закрыть лишние приложения); скрипт этого не
-делает.
-
-После разблокировки — строго по порядку:
-
-```bash
-# 1) финальная база: R1 и P/W/C parity (P1 и P>1)
 export ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib"
 export SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav"
-cargo test -p pockettts-gui-rust --release --lib real_g68_char_rules_parity_p1_p2 \
-  -- --ignored --nocapture --test-threads=1
-cargo test -p pockettts-gui-rust --release --lib real_g68_parity_pwc_int8 \
-  -- --ignored --nocapture --test-threads=1
-cargo test -p pockettts-gui-rust --release --lib real_g68_parity_pwc_fp32 \
-  -- --ignored --nocapture --test-threads=1
 
-# 2) контрольная малая конфигурация + screening по группам
-SHTORM_G69_WARMUP=1 ./tools/g69_research.sh run fast_int8
-./tools/g69_research.sh run-all
-
-# 3) финалисты: 3–5 повторов (пример)
-SHTORM_G69_REPEATS=3 SHTORM_G69_CONFIGS="1,2,2,4;2,1,2,4;1,4,4,1;2,2,4,2" \
-  ./tools/g69_research.sh run fast
+tools/g69_research.sh gate
+tools/g69_matrix_isolated.sh fast_int8 "1,1,1,1;1,1,1,2;1,1,1,3;1,1,1,4" 1
+tools/g69_matrix_isolated.sh fast "1,2,2,2;2,1,2,2" 1
+tools/g68_parity_isolated.sh int8   # P1/P>1, один кейс на процесс
+tools/g68_parity_isolated.sh fp32
+tools/g68_parity_isolated.sh rules
 ```
 
-Каждый прогон пишет строку в `out/g69/results.tsv`; сводка/медианы —
-`docs/G69_M1_PARALLEL_RESEARCH.md` после фактических данных.
+Сводный TSV: `docs/G69_RESULTS.tsv` (в Git). Полные артефакты —
+`out/g69/results_<group>.tsv`, `out/g69/parity_<group>.tsv` (не в Git).
 
----
+## 9. Вывод
 
-## 6. Что остаётся для RESEARCH READY (checkpoint C)
-
-- [ ] Реальные 4 группы (Fast/Slow × FP32/INT8) на одном корпусе.
-- [ ] R1 + P/W/C parity (P1 и P>1) на финальной базе при фактическом
-      admission.
-- [ ] Базовая матрица + топологии одинакового числа Pocket (3/4/6/8);
-      C=1,2,4/full для лидеров; T=6/8 при показаниях.
-- [ ] Обязательные «Оптимальный»/«Производительный» и P4W1C4T2.
-- [ ] Медианы/разброс, rejected/SKIP с причинами, thermal/pressure/swap
-      до/после.
-- [ ] **Пиковый физический footprint** INT8/FP32 (не только RSS),
-      startup, denoise/FFmpeg в согласованном scope, накладные расходы
-      P/W.
-- [ ] TSV со всеми валидными/отклонёнными конфигурациями, Pareto
-      speed/RAM/latency, рекомендации профилей (без изменения production
-      политики до G6.10).
-- [ ] Если на свободном Mac v3 систематически отказывает разумным
-      конфигурациям — это usability-blocker: опубликовать снимки и
-      предложение калибровки RAM admission (коэффициенты 1/2, 1/4 пока
-      не обоснованы экспериментально), не менять политику без
-      согласования.
-
-**Ограничения:** результатов G6.9 пока нет (0 прогонов); числа G6.8
-(v1/v2) не переносятся; RSS ≠ физический footprint; thermal-контроль
-автоматизирован частично (`pmset -g therm` — снимок); Windows-стенд не
-используется; переносить количественные выводы M1 на M5 нельзя.
-
----
-
-## 7. Следующее действие
-
-G6.9 остаётся **BLOCKED — RAM** до ручного освобождения памяти или
-предоставления другого стенда. G6.10 не начинать; PR не сливать.
-После разблокировки выполнить §5 и опубликовать `G6.9 RESEARCH READY —
-checkpoint C` с фактическими TSV/SHA/медианами; при повторной
-недостаточности ресурсов — снова BLOCKED с обновлённой диагностикой.
+G6.9 дал реальные screening-данные по T для четырёх групп и по 1/2/3
+Pocket для Fast, а также подтвердил побитовый паритет P1↔P>1 для INT8,
+FP32 и R1 под моделью допуска v3. Однако checkpoint C не достигнут:
+нет finalist-статистики (медианы/разброс/Pareto), топологий 4–8 Pocket,
+части обязательных измерений; admission v3 нестабилен для штатного
+P1W2C2T4 на чистой 16-ГиБ машине (нужно решение по калибровке/UX).
+READY не объявляется; G6.10 не начинать; PR не сливать.
