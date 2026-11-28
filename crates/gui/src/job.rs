@@ -4393,7 +4393,7 @@ mod tests {
     ///   SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
     ///   SHTORM_G69_GROUP=fast_int8 \
     ///   cargo test -p pockettts-gui-rust --release --lib real_g69_matrix \
-    ///     -- --ignored --nocapture --test-threads=1
+    ///   -- --ignored --nocapture --test-threads=1
     #[test]
     #[ignore = "G6.9 research: реальные прогоны матрицы; модели + ORT + достаточная RAM"]
     fn real_g69_matrix() {
@@ -4542,7 +4542,7 @@ mod tests {
                 adm.fits,
                 adm.short_line()
             );
-            let mut row: Vec<String> = vec![
+            let row: Vec<String> = vec![
                 group.clone(),
                 p.to_string(),
                 w.to_string(),
