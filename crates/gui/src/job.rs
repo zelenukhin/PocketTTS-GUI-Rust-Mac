@@ -4036,7 +4036,7 @@ mod tests {
     // ============ G6.8 (ТЗ §11.6): реальная матрица P/W/C/T на M1 ============
     // Production-конвейер приложения (execute_batch → диспетчер чанков;
     // НЕ независимые CLI-копии). Модель Fast FP32. Перед КАЖДОЙ
-    // конфигурацией — реальная проверка доступной RAM (`detect_measured`,
+    // конфигурацией — реальная проверка доступной RAM (`with_real_measurement`,
     // thread-local инъекция): не влезающие конфигурации ПРОПУСКАЮТСЯ с
     // зафиксированной причиной, а корректность отказа проверяется реальным
     // вызовом конвейера.
@@ -4048,9 +4048,10 @@ mod tests {
     #[test]
     #[ignore = "реальная матрица P/W/C/T: модели + ORT; прогоны идут по одной конфигурации"]
     fn real_g68_m1_matrix() {
-        // настоящие системные измерения: инъекция свежих caps в текущий
-        // поток (R9) — process-global env не используется
-        let _caps_real = crate::hwlimits::inject_caps(crate::hwlimits::detect_measured());
+        // B2: настоящие detect()/detect_fresh() (production-путь, кэш TTL /
+        // свежий замер), thread-local режим — без env и без замороженного
+        // снимка на весь цикл.
+        let _real = crate::hwlimits::with_real_measurement();
         // Тест исполняется один (--test-threads=1): переменные окружения
         // ниже не влияют на параллельные тесты — их просто нет.
         let root = find_project_root().expect("корень проекта (Cargo.toml + deps)");
@@ -4114,7 +4115,7 @@ mod tests {
         let mut skipped = Vec::new();
         for (p, w, c, t) in matrix {
             let tag = format!("g68_m1_p{p}w{w}c{c}t{t}");
-            let caps = crate::hwlimits::HardwareCapabilities::detect();
+            let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
             let mut cfg = crate::settings::ParallelSettings {
                 profile: crate::settings::ParallelProfile::Custom,
                 processes: p,
@@ -4156,7 +4157,7 @@ mod tests {
             let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
             let res = execute_batch(&s, &src, &Arc::new(AtomicBool::new(false)), &emit);
             let wall = t0.elapsed().as_secs_f64();
-            let avail_after = crate::hwlimits::HardwareCapabilities::detect()
+            let avail_after = crate::hwlimits::HardwareCapabilities::detect_fresh()
                 .available_ram_mb
                 .unwrap_or(0);
             let swap_after = swap_used_mb();
@@ -4220,33 +4221,22 @@ mod tests {
         );
     }
 
-    /// G6.8-review: ПРОИЗВОДСТВЕННЫЙ паритет P/W/C на macOS (execute_batch,
-    /// не CLI-копии): один и тот же текст/модель (Fast INT8)/seed/T дают
-    /// побайтово одинаковый WAV при P1W2C1, P1W2C2 и P2W1C2.
-    /// INT8 — чтобы две Pocket влезали в доступную RAM загруженной 16-ГБ
-    /// машины; RAM-допуск не обходится: непрошедшие конфигурации
-    /// пропускаются с диагностикой. Существующие real_g67_* паритетные
-    /// тесты используют Windows-пути REAL_ONNX_BASE/REAL_VOICE и на macOS
-    /// не запускаются — этот тест закрывает пробел.
-    ///
-    ///   ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
-    ///   SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
-    ///   cargo test -p pockettts-gui-rust --release --lib real_g68_parity_pwc_int8 \
-    ///     -- --ignored --nocapture --test-threads=1
-    /// G6.8-FIX: общий production-паритет P/W/C для заданной точности
-    /// (execute_batch, не CLI-копии): один и тот же текст/модель/seed/T
-    /// дают побайтово одинаковый WAV при разных P/W/C. RAM-допуск не
-    /// обходится: непрошедшие конфигурации пропускаются с диагностикой;
-    /// если допущено меньше `min_outputs` — паритет НЕ подтверждён (SKIP).
-    #[allow(clippy::too_many_arguments)]
+    /// G6.8-FIX/B2: общий production-паритет P/W/C для заданной точности
+    /// (execute_batch, не CLI-копии). Каждый кейс ОБЯЗАН быть валидным
+    /// (P≤N, W≤N/P, C≤P×W, T≤16) и не меняться при подготовке настроек —
+    /// иначе тест падает, а не выдаёт скрытый кламп за независимую
+    /// конфигурацию. Реальные detect()/detect_fresh() — через
+    /// `with_real_measurement` (не замороженный снимок, не env). RAM-допуск
+    /// не обходится: не влезающие кейсы SKIP; паритет подтверждается только
+    /// при сравнении успешных кейсов И покрытии P1 и P>1 (два однопроцессных
+    /// результата не доказывают межпроцессный паритет).
     fn real_parity_pwc_cases(
         tag_prefix: &str,
         model: ModelChoice,
         precision: shtorm_engine::ModelPrecision,
         cases: &[(&str, u32, u32, u32, u32)],
-        min_outputs: usize,
     ) {
-        let _caps_real = crate::hwlimits::inject_caps(crate::hwlimits::detect_measured());
+        let _real = crate::hwlimits::with_real_measurement();
         let root = find_project_root().expect("корень проекта (Cargo.toml + deps)");
         let onnx_base = root.join("models");
         let model_dir = onnx_base.join("ru-v2-fast");
@@ -4284,8 +4274,31 @@ mod tests {
         if ort.is_file() && std::env::var_os("ORT_DYLIB_PATH").is_none() {
             std::env::set_var("ORT_DYLIB_PATH", &ort);
         }
+        // Кейсы обязаны быть уникальными и валидными ДО запуска.
+        let mut seen = std::collections::HashSet::new();
+        for (tag, ..) in cases {
+            assert!(seen.insert(*tag), "[{tag_prefix}] повтор кейса {tag}");
+        }
+        let caps0 = crate::hwlimits::HardwareCapabilities::detect_fresh();
+        for (tag, p, w, c, t) in cases {
+            let cfg = crate::settings::ParallelSettings {
+                profile: crate::settings::ParallelProfile::Custom,
+                processes: *p,
+                workers_per_process: *w,
+                max_concurrent_chunks: *c,
+                ort_threads: *t,
+            };
+            assert!(
+                crate::hwlimits::is_within_cpu_limits(&cfg, &caps0),
+                "[{tag_prefix}/{tag}] невалидный кейс: P={p} W={w} C={c} T={t} \
+                 (N={}); C обязан быть ≤ P×W",
+                caps0.logical_cpus
+            );
+        }
         let text = g67_long_text(2);
         let mut outputs: Vec<(&str, Vec<u8>)> = Vec::new();
+        let mut saw_p1 = false;
+        let mut saw_multi = false;
         for (tag, p, w, c, t) in cases {
             let (p, w, c, t) = (*p, *w, *c, *t);
             let d = tmpdir(&format!("g68_parity_{tag_prefix}_{tag}"));
@@ -4305,18 +4318,31 @@ mod tests {
                 format: OutputFormatChoice::Wav,
                 ..Default::default()
             };
-            s.set_parallel_config(crate::settings::ParallelSettings {
+            let cfg = crate::settings::ParallelSettings {
                 profile: crate::settings::ParallelProfile::Custom,
                 processes: p,
                 workers_per_process: w,
                 max_concurrent_chunks: c,
                 ort_threads: t,
-            });
+            };
+            s.set_parallel_config(cfg);
             s.clamped();
-            let caps = crate::hwlimits::HardwareCapabilities::detect();
-            let adm = crate::hwlimits::ram_admission(&s.parallel_cpu, &caps, precision);
+            assert_eq!(
+                s.parallel_cpu, cfg,
+                "[{tag_prefix}/{tag}] подготовка настроек изменила P/W/C/T — \
+                 кейс не является отдельной конфигурацией"
+            );
+            let planned = cfg.planned_pockets() as usize;
+            // Свежий замер на КАЖДЫЙ запуск (detect_fresh, без кэша).
+            let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
+            let adm = crate::hwlimits::ram_admission(&cfg, &caps, precision);
+            eprintln!(
+                "[{tag_prefix}/{tag}] P={p} W={w} C={c} T={t} | P×W={} | загрузится {planned} Pocket | {}",
+                p * w,
+                adm.short_line()
+            );
             if !adm.fits {
-                eprintln!("[{tag_prefix}/{tag}] SKIP по RAM: {}", adm.short_line());
+                eprintln!("[{tag_prefix}/{tag}] SKIP по RAM (кейс не исполнялся)");
                 continue;
             }
             let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
@@ -4332,6 +4358,13 @@ mod tests {
                 "[{tag_prefix}/{tag}] {}",
                 res.summary
             );
+            let report = res.batch.as_ref().expect("отчёт пакета");
+            assert_eq!(
+                report.pool_loads,
+                Some(planned),
+                "[{tag_prefix}/{tag}] фактически загруженных Pocket: {}",
+                report.summary()
+            );
             let wav = out.join("f0.wav");
             assert!(wav.is_file(), "[{tag_prefix}/{tag}] {}", wav.display());
             let bytes = std::fs::read(&wav).unwrap();
@@ -4341,16 +4374,14 @@ mod tests {
                 sha256_file(&wav)
             );
             outputs.push((tag, bytes));
+            if p == 1 {
+                saw_p1 = true;
+            } else {
+                saw_multi = true;
+            }
         }
-        if outputs.len() < min_outputs {
-            eprintln!(
-                "SKIP: допущено RAM только {} из {} конфигураций — паритет {tag_prefix} \
-                 не подтверждён",
-                outputs.len(),
-                cases.len()
-            );
-            return;
-        }
+        // Сравниваем ЛЮБЫЕ успешно выполненные кейсы, даже если полное
+        // покрытие не достигнуто.
         for i in 1..outputs.len() {
             assert!(
                 outputs[0].1 == outputs[i].1,
@@ -4361,60 +4392,82 @@ mod tests {
                 outputs[i].1.len()
             );
         }
-        eprintln!(
-            "ПАРИТЕТ {tag_prefix} P/W/C: {} конфигурации совпали побайтово",
-            outputs.len()
-        );
+        if outputs.len() < 2 {
+            eprintln!(
+                "SKIP ({tag_prefix}): исполнено {} из {} кейсов — сравнивать нечего \
+                 (P1={saw_p1}, P>1={saw_multi})",
+                outputs.len(),
+                cases.len()
+            );
+            return;
+        }
+        if saw_p1 && saw_multi {
+            eprintln!(
+                "ПАРИТЕТ {tag_prefix} P/W/C ПОДТВЕРЖДЁН: {} кейсов совпали побайтово \
+                 (P1 и P>1 покрыты)",
+                outputs.len()
+            );
+        } else {
+            eprintln!(
+                "SKIP ({tag_prefix}): сравнены {} кейсов побайтово, но покрытие P1/P>1 \
+                 не достигнуто (P1={saw_p1}, P>1={saw_multi}) — паритет не подтверждён",
+                outputs.len()
+            );
+        }
     }
 
-    /// G6.8: ПРОИЗВОДСТВЕННЫЙ паритет P/W/C на macOS (execute_batch, не
-    /// CLI-копии): Fast INT8, одинаковые текст/seed/T=2. Включены изменения
-    /// P, W и C, а также W при фиксированном P (C=3). INT8 — чтобы Pocket
-    /// влезали в доступную RAM загруженной 16-ГБ машины; RAM-допуск не
-    /// обходится: непрошедшие конфигурации пропускаются с диагностикой.
+    /// G6.8: production-паритет P/W/C, Fast INT8, T=2, seed 42. Кейсы:
+    /// P1W1C1 (1 Pocket) vs P1W2C1 (W при том же числе Pocket) vs P1W2C2
+    /// (2 Pocket) vs P2W1C1/P2W1C2 (P>1; C при неизменной загрузке) —
+    /// минимум одна P1 и одна P>1 для доказательства межпроцессного
+    /// паритета. P1W3C3/P2W2C2 — если хватает RAM.
     ///
     ///   ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
     ///   SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
     ///   cargo test -p pockettts-gui-rust --release --lib real_g68_parity_pwc_int8 \
     ///     -- --ignored --nocapture --test-threads=1
     #[test]
-    #[ignore = "реальный синтез INT8 (2–3 Pocket): модели + ORT; ~1 мин"]
+    #[ignore = "реальный синтез INT8 (1–4 Pocket): модели + ORT; ~1–2 мин"]
     fn real_g68_parity_pwc_int8() {
         real_parity_pwc_cases(
             "int8",
             ModelChoice::FastInt8,
             shtorm_engine::ModelPrecision::Int8,
             &[
+                ("p1w1c1t2", 1, 1, 1, 2),
                 ("p1w2c1t2", 1, 2, 1, 2),
                 ("p1w2c2t2", 1, 2, 2, 2),
-                ("p1w2c4t2", 1, 2, 4, 2),
-                ("p1w3c3t2", 1, 3, 3, 2),
+                ("p2w1c1t2", 2, 1, 1, 2),
                 ("p2w1c2t2", 2, 1, 2, 2),
+                ("p1w3c3t2", 1, 3, 3, 2),
+                ("p2w2c2t2", 2, 2, 2, 2),
             ],
-            3,
         );
     }
 
     /// G6.8: то же для FP32 (по умолчанию приложения). 2 Pocket FP32
-    /// требуют ≈3.7 ГиБ с резервом — на загруженной машине конфигурации
-    /// честно пропускаются; минимум для вывода о паритете — P1 и P2.
+    /// требуют ≈3.6 ГиБ с резервом — на загруженной машине кейсы честно
+    /// пропускаются; паритет подтверждается только при покрытии P1 и P>1.
     ///
     ///   ORT_DYLIB_PATH=... SHTORM_TEST_VOICE=... \
     ///   cargo test -p pockettts-gui-rust --release --lib real_g68_parity_pwc_fp32 \
     ///     -- --ignored --nocapture --test-threads=1
     #[test]
-    #[ignore = "реальный синтез FP32 (2 Pocket): модели + ORT; ~1 мин, нужна свободная RAM"]
+    #[ignore = "реальный синтез FP32 (1–4 Pocket): модели + ORT; нужна свободная RAM"]
     fn real_g68_parity_pwc_fp32() {
         real_parity_pwc_cases(
             "fp32",
             ModelChoice::Fast,
             shtorm_engine::ModelPrecision::Fp32,
             &[
+                ("p1w1c1t2", 1, 1, 1, 2),
                 ("p1w2c1t2", 1, 2, 1, 2),
                 ("p1w2c2t2", 1, 2, 2, 2),
+                ("p2w1c1t2", 2, 1, 1, 2),
                 ("p2w1c2t2", 2, 1, 2, 2),
+                ("p1w3c3t2", 1, 3, 3, 2),
+                ("p2w2c2t2", 2, 2, 2, 2),
             ],
-            2,
         );
     }
 
@@ -4436,7 +4489,9 @@ mod tests {
     #[test]
     #[ignore = "реальный синтез INT8: R1-регрессия char_rules при разных P/W/C; ~1 мин"]
     fn real_g68_char_rules_parity_p1_p2() {
-        let _caps_real = crate::hwlimits::inject_caps(crate::hwlimits::detect_measured());
+        // B2: реальные detect()/detect_fresh() на каждый запуск, без
+        // замороженного снимка и без process-global env.
+        let _real = crate::hwlimits::with_real_measurement();
         let root = find_project_root().expect("корень проекта (Cargo.toml + deps)");
         let onnx_base = root.join("models");
         let runtime = onnx_base.join("ru-v2-fast").join("runtime.json");
@@ -4457,7 +4512,7 @@ mod tests {
         );
         let voice = std::env::var("SHTORM_TEST_VOICE")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/Volumes/T7/Temp/models/Microsoft Brian.wav"));
+            .unwrap_or_else(|_| PathBuf::from(real_voice_path()));
         if !voice.is_file() {
             eprintln!("SKIP: нет голоса {} (SHTORM_TEST_VOICE)", voice.display());
             return;
@@ -4472,13 +4527,32 @@ mod tests {
                     Втор+ое предлож+ение для над+ёжности прогона, ещё немн+ого слов."
             .to_string();
         let precision = shtorm_engine::ModelPrecision::Int8;
-        let mut outputs: Vec<(&str, Vec<u8>)> = Vec::new();
-        for (tag, p, w, c, t) in [
-            ("p1w2c1t2", 1u32, 2u32, 1u32, 2u32),
+        let cases = [
+            ("p1w1c1t2", 1u32, 1u32, 1u32, 2u32),
             ("p1w2c2t2", 1, 2, 2, 2),
-            ("p1w3c3t2", 1, 3, 3, 2),
+            ("p2w1c1t2", 2, 1, 1, 2),
             ("p2w1c2t2", 2, 1, 2, 2),
-        ] {
+            ("p1w3c3t2", 1, 3, 3, 2),
+        ];
+        let caps0 = crate::hwlimits::HardwareCapabilities::detect_fresh();
+        for (tag, p, w, c, t) in cases {
+            let cfg = crate::settings::ParallelSettings {
+                profile: crate::settings::ParallelProfile::Custom,
+                processes: p,
+                workers_per_process: w,
+                max_concurrent_chunks: c,
+                ort_threads: t,
+            };
+            assert!(
+                crate::hwlimits::is_within_cpu_limits(&cfg, &caps0),
+                "[{tag}] невалидный кейс: C={c} > P×W={}",
+                p * w
+            );
+        }
+        let mut outputs: Vec<(&str, Vec<u8>)> = Vec::new();
+        let mut saw_p1 = false;
+        let mut saw_multi = false;
+        for (tag, p, w, c, t) in cases {
             let d = tmpdir(&format!("g68_rules_{tag}"));
             let src = d.join("src");
             let out = d.join("out");
@@ -4496,18 +4570,28 @@ mod tests {
                 format: OutputFormatChoice::Wav,
                 ..Default::default()
             };
-            s.set_parallel_config(crate::settings::ParallelSettings {
+            let cfg = crate::settings::ParallelSettings {
                 profile: crate::settings::ParallelProfile::Custom,
                 processes: p,
                 workers_per_process: w,
                 max_concurrent_chunks: c,
                 ort_threads: t,
-            });
+            };
+            s.set_parallel_config(cfg);
             s.clamped();
-            let caps = crate::hwlimits::HardwareCapabilities::detect();
-            let adm = crate::hwlimits::ram_admission(&s.parallel_cpu, &caps, precision);
+            assert_eq!(
+                s.parallel_cpu, cfg,
+                "[{tag}] подготовка изменила P/W/C/T — кейс не отдельная конфигурация"
+            );
+            let planned = cfg.planned_pockets() as usize;
+            let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
+            let adm = crate::hwlimits::ram_admission(&cfg, &caps, precision);
+            eprintln!(
+                "[{tag}] P={p} W={w} C={c} T={t} | загрузится {planned} Pocket | {}",
+                adm.short_line()
+            );
             if !adm.fits {
-                eprintln!("[{tag}] SKIP по RAM: {}", adm.short_line());
+                eprintln!("[{tag}] SKIP по RAM (кейс не исполнялся)");
                 continue;
             }
             let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
@@ -4518,23 +4602,50 @@ mod tests {
                 continue;
             }
             assert_eq!(res.status, JobStatus::Completed, "[{tag}] {}", res.summary);
+            let report = res.batch.as_ref().expect("отчёт пакета");
+            assert_eq!(
+                report.pool_loads,
+                Some(planned),
+                "[{tag}] фактически загруженных Pocket: {}",
+                report.summary()
+            );
             let wav = out.join("f0.wav");
             let bytes = std::fs::read(&wav).unwrap();
-            eprintln!("[{tag}] {} байт: {}", bytes.len(), wav.display());
+            eprintln!("[{tag}] {} байт, SHA256 {}", bytes.len(), sha256_file(&wav));
             outputs.push((tag, bytes));
-        }
-        if outputs.len() < 2 {
-            eprintln!("SKIP: RAM не допустила минимум две конфигурации");
-            return;
+            if p == 1 {
+                saw_p1 = true;
+            } else {
+                saw_multi = true;
+            }
         }
         for i in 1..outputs.len() {
             assert!(
                 outputs[0].1 == outputs[i].1,
-                "P/W/C изменили WAV при char_rules: {} ({} байт) vs {} ({} байт) —                  WAV обязан совпадать",
+                "P/W/C изменили WAV при char_rules: {} ({} байт) vs {} ({} байт) — \
+                 WAV обязан совпадать",
                 outputs[0].0,
                 outputs[0].1.len(),
                 outputs[i].0,
                 outputs[i].1.len()
+            );
+        }
+        if outputs.len() < 2 {
+            eprintln!(
+                "SKIP (R1): исполнено {} из {} кейсов — сравнивать нечего (P1={saw_p1}, P>1={saw_multi})",
+                outputs.len(),
+                cases.len()
+            );
+        } else if saw_p1 && saw_multi {
+            eprintln!(
+                "R1 GREEN: {} кейсов char_rules совпали побайтово (P1 и P>1 покрыты)",
+                outputs.len()
+            );
+        } else {
+            eprintln!(
+                "SKIP (R1): сравнены {} кейсов, но покрытие P1/P>1 не достигнуто \
+                 (P1={saw_p1}, P>1={saw_multi})",
+                outputs.len()
             );
         }
     }
