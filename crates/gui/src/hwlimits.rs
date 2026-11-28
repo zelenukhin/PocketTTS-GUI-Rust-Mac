@@ -342,18 +342,19 @@ pub struct MemorySnapshot {
 
 /// Чистая консервативная модель доступной RAM (R2/R3):
 /// 1) `free_count` — доступно немедленно;
-/// 2) `inactive` учитывается ТОЛЬКО file-backed частью
+/// 2) `inactive` учитывается file-backed частью
 ///    `min(inactive, external)` — такие страницы вытесняются без записи в
-///    swap; anonymous inactive требует swap/компрессии и НЕ обещается;
+///    swap; anonymous-часть inactive — ТОЛЬКО в пределах свободного swap
+///    (`vm.swapusage.xsu_avail`): больше, чем туда поместится, не
+///    обещается (macOS умеет растить swap, но рост не предполагается);
 /// 3) `purgeable` не добавляется: это счётчик резидентных страниц, уже
 ///    входящих в active/inactive (прежняя формула free+inactive+purgeable
 ///    дважды считала purgeable-inactive и добавляла purgeable-active);
-/// 4) давление: Normal/Warning — file-backed reclaim разрешён (он не пишет
-///    в swap; anonymous и так не учитывается); Critical, неизвестное
-///    давление (отказ API) или Warning при полностью исчерпанном swap —
-///    только free. Warning сам по себе не обнуляет оценку: иначе на любой
-///    загруженной машине (давление warning — обычное состояние при
-///    активном swap) приложение отказывало бы даже 1 Pocket;
+/// 4) давление: Normal/Warning — reclaim разрешён; Critical и неизвестное
+///    давление (отказ API) — только free. Warning сам по себе не обнуляет
+///    оценку: иначе на любой загруженной машине (давление warning —
+///    обычное состояние при активном swap) приложение отказывало бы даже
+///    1 Pocket; при исчерпанном swap anonymous-кредит автоматически 0;
 /// 5) speculative не добавляется (уже в free); compressor не считается
 ///    доступным.
 ///
@@ -363,12 +364,8 @@ pub struct MemorySnapshot {
 pub fn estimate_available_mb_pure(s: &MemorySnapshot) -> u64 {
     let to_mb = |pages: u64| pages.saturating_mul(s.page_size) / (1024 * 1024);
     let free = to_mb(s.free_pages);
-    let swap_exhausted = s.swap_total_mb > 0 && s.swap_avail_mb == 0;
     let reclaimable = match s.pressure {
-        MemoryPressure::Normal => true,
-        // Warning: file-backed reclaim не требует swap; anonymous и так не
-        // учитывается. Полностью исчерпанный swap — консервативно free-only.
-        MemoryPressure::Warning => !swap_exhausted,
+        MemoryPressure::Normal | MemoryPressure::Warning => true,
         // Critical/Unknown: система уже под давлением или состояние
         // неизвестно — reclaim не обещается.
         MemoryPressure::Critical | MemoryPressure::Unknown => false,
@@ -377,7 +374,17 @@ pub fn estimate_available_mb_pure(s: &MemorySnapshot) -> u64 {
         return free;
     }
     let file_backed_inactive = s.inactive_pages.min(s.external_pages);
+    // Anonymous inactive: только в пределах СВОБОДНОГО swap (байты →
+    // страницы). Swap исчерпан → кредит 0 (file-backed всё равно доступен).
+    let anon_inactive = s.inactive_pages.saturating_sub(file_backed_inactive);
+    let swap_credit_pages = s
+        .swap_avail_mb
+        .saturating_mul(1024 * 1024)
+        .checked_div(s.page_size.max(1))
+        .unwrap_or(0);
+    let anon_reclaim = anon_inactive.min(swap_credit_pages);
     free.saturating_add(to_mb(file_backed_inactive))
+        .saturating_add(to_mb(anon_reclaim))
 }
 
 /// Свежая оценка доступной RAM, МиБ (без кэша).
@@ -1129,18 +1136,31 @@ mod tests {
                 "давление {pressure:?}: reclaim не обещается"
             );
         }
-        // warning: file-backed inactive учитывается (anonymous и так не
-        // учитывается; warning — обычное состояние машины с активным swap)
+        // warning: file-backed inactive учитывается (warning — обычное
+        // состояние машины с активным swap)
         let mut s = snap(1000, 5000, 5000, 0);
         s.pressure = MemoryPressure::Warning;
         assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(5000));
-        // warning + полностью исчерпанный swap → консервативно только free
+        // anonymous inactive сверх file-backed: кредит ограничен свободным
+        // swap; swap исчерпан → кредита нет, file-backed остаётся
+        let mut s = snap(1000, 5000, 2000, 0); // anon inactive = 3000
+        s.pressure = MemoryPressure::Warning;
+        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(2000));
         s.swap_total_mb = 4096;
         s.swap_avail_mb = 0;
-        assert_eq!(estimate_available_mb_pure(&s), mb(1000));
-        // swap есть и свободен → снова учитывается
+        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(2000));
+        // свободный swap меньше anonymous inactive → кредит = swap
+        s.swap_avail_mb = 16; // 16 МиБ = 1024 страницы по 16 КиБ
+        assert_eq!(
+            estimate_available_mb_pure(&s),
+            mb(1000) + mb(2000) + mb(1024)
+        );
+        // swap с запасом → весь anonymous inactive учтён
         s.swap_avail_mb = 1024;
-        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(5000));
+        assert_eq!(
+            estimate_available_mb_pure(&s),
+            mb(1000) + mb(2000) + mb(3000)
+        );
     }
 
     /// Сообщения: требуемый/доступный объём и рекомендация присутствуют.
