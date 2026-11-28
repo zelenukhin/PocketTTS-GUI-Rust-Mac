@@ -444,8 +444,11 @@ pub fn file_inactive_lower_bound_pages(s: &MemorySnapshot) -> u64 {
 /// (Warning). Резерв 1500 МиБ НЕ является доказательством покрытия этой
 /// ошибки — он покрывает лишь типичную погрешность/потребление GUI.
 fn file_inactive_credit_pages(s: &MemorySnapshot) -> u64 {
+    // v4: Normal — полный U (калибровка G6.9); Warning — U/4;
+    // Critical/Unknown — 0. Дальнейшее повышение кредита запрещено без
+    // отдельного согласования.
     let divisor = match s.pressure {
-        MemoryPressure::Normal => 2,
+        MemoryPressure::Normal => 1,
         MemoryPressure::Warning => 4,
         MemoryPressure::Critical | MemoryPressure::Unknown => return 0,
     };
@@ -455,19 +458,21 @@ fn file_inactive_credit_pages(s: &MemorySnapshot) -> u64 {
 /// Оценка доступной RAM (R2/R3, B1):
 /// 1) `free_count` — ГАРАНТИРОВАННО доступно немедленно (speculative уже
 ///    входит в free_count — SDK mach/vm_statistics.h);
-/// 2) file-backed inactive — только ЧАСТЬ верхней границы
-///    `min(inactive, external)` (1/2 Normal, 1/4 Warning): распределение
-///    очередей по типам страниц SDK/XNU не отдаёт, поэтому это
-///    эвристика с явной границей ошибки, а не фактическое пересечение;
-///    dirty file-backed могут требовать writeback;
+/// 2) file-backed inactive — доля верхней границы
+///    `U = min(inactive, external)`: v4 — U при Normal, U/4 при Warning;
+///    распределение очередей по типам страниц SDK/XNU не отдаёт, поэтому
+///    это эвристика с явной границей ошибки (не хуже кредита), а не
+///    фактическое пересечение; dirty file-backed могут требовать writeback;
 /// 3) anonymous inactive НЕ кредитуется: swap — не свободная физическая
 ///    RAM; выгрузка требует I/O и времени, а свободный swap ничего не
 ///    говорит об устойчивой пропускной способности. `vm.swapusage`
 ///    снимается ТОЛЬКО для диагностики (в сумме и guard-е не участвует);
 /// 4) `purgeable_count` не добавляется (резидентные страницы уже в
 ///    active/inactive — прежняя формула считала их дважды, R2);
-/// 5) давление: Normal — кредит upper/2; Warning — upper/4; Critical и
-///    Unknown (отказ API) — только free;
+/// 5) давление (G6.9 v4): Normal — кредит U целиком (прагматическая
+///    калибровка по согласованию ревью; U — верхняя граница, не гарантия);
+///    Warning — U/4; Critical/Unknown — только free; оценка ограничена
+///    физическим total RAM (cap_available_mb);
 /// 6) speculative не складывается; compressor не считается доступным.
 ///
 /// Оценка — НЕ гарантия отсутствия OOM и не доказанная нижняя граница:
@@ -480,6 +485,15 @@ pub fn estimate_available_mb_pure(s: &MemorySnapshot) -> u64 {
     let to_mb = |pages: u64| pages.saturating_mul(s.page_size) / (1024 * 1024);
     let free = to_mb(s.free_pages);
     free.saturating_add(to_mb(file_inactive_credit_pages(s)))
+}
+
+/// Ограничить оценку физическим объёмом установленной RAM (v4): оценка
+/// не может превышать total; None — ограничение невозможно/неизвестно.
+pub fn cap_available_mb(available: u64, total: Option<u64>) -> u64 {
+    match total {
+        Some(t) => available.min(t),
+        None => available,
+    }
 }
 
 /// `free_count` на момент замера, МиБ — только диагностика (не гарантия
@@ -496,7 +510,10 @@ pub fn free_at_measurement_mb(s: &MemorySnapshot) -> u64 {
 fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
     match memory_snapshot() {
         Some(s) => (
-            Some(estimate_available_mb_pure(&s)),
+            Some(cap_available_mb(
+                estimate_available_mb_pure(&s),
+                total_ram_mb(),
+            )),
             Some(free_at_measurement_mb(&s)),
         ),
         None => (None, None),
@@ -647,7 +664,12 @@ fn total_ram_mb() -> Option<u64> {
 /// счётчика Windows не даёт — гарантированная часть равна той же оценке.
 #[cfg(windows)]
 fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
-    let available = global_memory_status().map(|st| st.ullAvailPhys / (1024 * 1024));
+    let available = global_memory_status().map(|st| {
+        cap_available_mb(
+            st.ullAvailPhys / (1024 * 1024),
+            Some(st.ullTotalPhys / (1024 * 1024)),
+        )
+    });
     (available, available)
 }
 
@@ -1295,8 +1317,8 @@ mod tests {
             estimate_available_mb_pure(&a),
             estimate_available_mb_pure(&c)
         );
-        // Normal: free + upper/2, upper = min(inactive=2000, external=3000)
-        assert_eq!(estimate_available_mb_pure(&a), mb(1000) + mb(1000));
+        // v4 Normal: free + U, U = min(inactive=2000, external=3000)
+        assert_eq!(estimate_available_mb_pure(&a), mb(1000) + mb(2000));
     }
 
     /// B1: одинаковая агрегатная картина может скрывать РАЗНОЕ
@@ -1322,11 +1344,11 @@ mod tests {
             "верхняя граница — min(inactive, external)"
         );
         assert!(file_inactive_lower_bound_pages(&s) <= file_inactive_upper_bound_pages(&s));
-        // Normal: кредит = половина верхней границы, НЕ пересечение
-        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(2500));
-        // Максимальная переоценка эвристики = кредит (2500 страниц)
-        let max_overestimate_pages = file_inactive_upper_bound_pages(&s) / 2;
-        assert_eq!(max_overestimate_pages, 2500);
+        // v4 Normal: кредит = U целиком, НЕ доказанное пересечение
+        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(5000));
+        // Максимальная переоценка эвристики = кредит (5000 страниц)
+        let max_overestimate_pages = file_inactive_upper_bound_pages(&s);
+        assert_eq!(max_overestimate_pages, 5000);
         // Другая (невидимая счётчикам) раскладка тех же агрегатов:
         // четыре разных распределения дают ОДИН результат — модель
         // сознательно distribution-blind.
@@ -1334,7 +1356,7 @@ mod tests {
         s2.internal_pages = 0; // все inactive могут быть file-backed
         s2.active_pages = 5000;
         s2.wire_pages = 0;
-        assert_eq!(estimate_available_mb_pure(&s2), mb(1000) + mb(2500));
+        assert_eq!(estimate_available_mb_pure(&s2), mb(1000) + mb(5000));
         // Вторая нижняя граница: external вне inactive ограничен
         // active+wire+speculative → file_inactive ≥ external − non_inactive
         let mut s3 = snap(1000, 5000, 5000, 0);
@@ -1349,17 +1371,17 @@ mod tests {
         assert!(file_inactive_lower_bound_pages(&s3) <= file_inactive_upper_bound_pages(&s3));
     }
 
-    /// R3/B1: давление и swap. Кредит — upper/2 (Normal), upper/4
-    /// (Warning), 0 (Critical/Unknown). Swap в сумму НЕ входит: свободный
-    /// swap — не свободная физическая RAM; выгрузка требует I/O. Поля
-    /// swap снимаются для диагностики и не меняют оценку.
+    /// R3/B1/v4: давление и swap. Кредит — U (Normal), U/4 (Warning),
+    /// 0 (Critical/Unknown). Swap в сумму НЕ входит: свободный swap — не
+    /// свободная физическая RAM; выгрузка требует I/O. Поля swap снимаются
+    /// для диагностики и не меняют оценку.
     #[test]
     fn available_model_pressure_and_swap_policy() {
         let base = snap(1000, 5000, 2000, 0);
         assert_eq!(
             estimate_available_mb_pure(&base),
-            mb(1000) + mb(1000),
-            "Normal: free + min(5000,2000)/2"
+            mb(1000) + mb(2000),
+            "v4 Normal: free + min(5000,2000)"
         );
         let mut warning = base;
         warning.pressure = MemoryPressure::Warning;
@@ -1382,12 +1404,102 @@ mod tests {
         let mut s = base;
         s.swap_total_mb = 4096;
         s.swap_avail_mb = 0;
-        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(1000));
+        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(2000));
         s.swap_avail_mb = 4096;
-        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(1000));
+        assert_eq!(estimate_available_mb_pure(&s), mb(1000) + mb(2000));
         // гарантированная часть — только free и не зависит от эвристики
         assert_eq!(free_at_measurement_mb(&s), mb(1000));
         assert!(free_at_measurement_mb(&s) <= estimate_available_mb_pure(&s));
+    }
+
+    /// G6.9 v4: Normal = free + U, Warning = free + U/4,
+    /// Critical/Unknown = free; U=0; cap по total; overflow безопасен.
+    #[test]
+    fn v4_policy_cap_u_zero_and_overflow() {
+        // U=0 (нет inactive/external)
+        let zero = snap(1000, 0, 0, 0);
+        assert_eq!(estimate_available_mb_pure(&zero), mb(1000));
+        // Normal = free + U
+        let normal = snap(1000, 4000, 2000, 0);
+        assert_eq!(estimate_available_mb_pure(&normal), mb(1000) + mb(2000));
+        // Warning = free + U/4
+        let mut warning = normal;
+        warning.pressure = MemoryPressure::Warning;
+        assert_eq!(estimate_available_mb_pure(&warning), mb(1000) + mb(500));
+        // Critical/Unknown = free
+        for pressure in [MemoryPressure::Critical, MemoryPressure::Unknown] {
+            let mut s = normal;
+            s.pressure = pressure;
+            assert_eq!(estimate_available_mb_pure(&s), mb(1000));
+        }
+        // cap по физическому total
+        assert_eq!(cap_available_mb(20_000, Some(16_384)), 16_384);
+        assert_eq!(cap_available_mb(8_000, Some(16_384)), 8_000);
+        assert_eq!(cap_available_mb(20_000, None), 20_000);
+        // overflow: гигантские счётчики не паникуют, результат насыщается
+        let huge = MemorySnapshot {
+            page_size: 16 * 1024,
+            free_pages: u64::MAX / 2,
+            inactive_pages: u64::MAX / 2,
+            external_pages: u64::MAX / 2,
+            internal_pages: 0,
+            active_pages: 0,
+            wire_pages: 0,
+            purgeable_pages: 0,
+            speculative_pages: 0,
+            compressor_pages: 0,
+            pressure: MemoryPressure::Normal,
+            swap_total_mb: 0,
+            swap_avail_mb: 0,
+        };
+        assert!(
+            estimate_available_mb_pure(&huge) > 0,
+            "насыщение без паники"
+        );
+        assert_eq!(cap_available_mb(u64::MAX, Some(16_384)), 16_384);
+    }
+
+    /// G6.9 v4: сравнение v3 и v4 на реальных снимках сессии. v4 при
+    /// Normal >= v3, при Warning совпадает; решения admission для штатных
+    /// FP32/INT8 конфигураций зафиксированы.
+    #[test]
+    fn v4_vs_v3_on_real_snapshots() {
+        // (free_mb, inactive_mb, external_mb, pressure)
+        let cases = [
+            (1495u64, 4239u64, 3399u64, MemoryPressure::Normal), // idle после reboot
+            (1126, 4403, 3277, MemoryPressure::Normal),          // низкое окно
+            (2652, 3369, 3277, MemoryPressure::Normal),          // высокое окно
+            (605, 3072, 1741, MemoryPressure::Warning),          // старое warning-окно
+        ];
+        let fp32_p1w1 = 2600u64;
+        let fp32_p1w2 = 3700u64;
+        let int8_p1w1 = 2200u64;
+        let int8_p1w2 = 2900u64;
+        for (free, inactive, external, pressure) in cases {
+            let u = inactive.min(external);
+            let (v3, v4) = match pressure {
+                MemoryPressure::Normal => (free + u / 2, free + u),
+                MemoryPressure::Warning => (free + u / 4, free + u / 4),
+                _ => (free, free),
+            };
+            assert!(v4 >= v3, "v4 не ниже v3 при {pressure:?}");
+            if pressure == MemoryPressure::Normal {
+                // штатный FP32 (точность по умолчанию) на низком окне:
+                // v3 отказывает P1W2, v4 допускает
+                if free == 1126 {
+                    assert!(v3 >= fp32_p1w1 && v3 < fp32_p1w2);
+                    assert!(v4 >= fp32_p1w2);
+                }
+                // INT8 P1W2 допускается обеими на всех Normal-снимках
+                assert!(v4 >= int8_p1w2);
+            } else {
+                assert!(v4 < fp32_p1w1, "warning: FP32 P1W1 не обещается");
+                assert!(v4 < int8_p1w1 || v4 < int8_p1w2);
+            }
+        }
+        // required-константы не менялись
+        assert_eq!(fp32_p1w1, 2600);
+        assert_eq!(int8_p1w2, 2900);
     }
 
     /// Сообщения: требуемый/доступный объём и рекомендация присутствуют.

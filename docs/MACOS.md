@@ -36,9 +36,9 @@ cargo test --workspace                        # 340 тестов, все зел�
 W 1..=floor(N/P), C 1..=P×W, T 1..=16. Доступная RAM на macOS
 оценивается нативным `host_statistics64(HOST_VM_INFO64)` (G6.8-FIX/B1):
 `free` + доля ВЕРХНЕЙ границы file-backed inactive
-(`U=min(inactive, external)`): U/2 при Normal, U/4 при Warning, 0 при
-Critical/Unknown; swap не кредитуется; purgeable/speculative не
-складываются. Это явно ограниченная эвристика (истинное пересечение
+(`U=min(inactive, external)`): U при Normal (калибровка v4), U/4 при
+Warning, 0 при Critical/Unknown; оценка ограничена physical total; swap
+не кредитуется; purgeable/speculative не складываются. Это явно ограниченная эвристика (истинное пересечение
 лежит в [L,U]), не гарантия. Перед запуском синтеза RAM проверяется
 свежим замером, недостаток — отказ с точными числами и «свободно на
 момент замера» (настройки не подменяются). Детали и формулы —

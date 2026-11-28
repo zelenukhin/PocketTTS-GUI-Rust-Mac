@@ -58,6 +58,12 @@ smoke совпал с прежним эталоном побитово (см. §
 
 ### 2.1 Модель доступной RAM (R2/R3, повторное ревью B1)
 
+> **G6.9 v4 (2026-11-29):** Normal-кредит калиброван с U/2 до U
+> (Warning U/4, Critical/Unknown free, cap по physical total) по
+> согласованию ревью; см. `docs/PARALLEL_LIMITS.md` и
+> `docs/G69_M1_PARALLEL_RESEARCH.md`. Описанная ниже v3 — историческая
+> база G6.8.
+
 Первичные источники: SDK `mach/vm_statistics.h`, XNU
 `osfmk/vm/vm_resident.c`, `vm_swap.c`.
 

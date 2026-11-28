@@ -106,10 +106,11 @@ macOS-кода удалена (198ac30). Оперативное состояни
   macOS RAM — bounded-эвристика G6.8-FIX/B1: sysctl hw.memsize +
   host_statistics64/HOST_VM_INFO64; верхняя граница file-backed inactive
   `U=min(inactive, external)` (НЕ фактическое пересечение; есть и
-  доказуемая нижняя L), кредит `U/2` (Normal) / `U/4` (Warning) / 0
+  доказуемая нижняя L), кредит `U` (Normal, v4) / `U/4` (Warning) / 0
   (Critical/Unknown), swap НЕ кредитуется; purgeable/speculative не
   складываются; `free_at_measurement_mb` — только диагностика; Windows —\n  GlobalMemoryStatusEx),
-  кэш статики и RAM ~1.5 с, чистые клампы/инварианты P ≤ N, W ≤ floor(N/P),
+  cap по physical total, кэш статики и RAM ~1.5 с, чистые клампы/
+  инварианты P ≤ N, W ≤ floor(N/P),
   C ≤ P×W, T ≤ 16, протокольный MAX_IPC_WORKERS=256 входит в W-диапазоны,
   оценки RAM 1100/700 МиБ на Pocket + резерв 1500 МиБ, `ram_admission`
   (жёсткий допуск запуска, fallback min(total/2, 4096)),
