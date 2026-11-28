@@ -32,7 +32,7 @@ smoke совпал с прежним эталоном побитово (см. §
 | **R6** Med | `5ee8633` | при загрузке зажимается только параллельная секция; заметка — точный diff всех полей | код: `clamped()` правил temperature/threads и автоперезаписывал | `load_clamps_only_parallel_section_and_reports_exact_diff` |
 | **R7** Med | — | **DEFER до G6.10** (см. §7) | — | `detect_profile` не используется production; политика профилей — G6.10 |
 | **R8** Med | `0ba3a39` | переносимые real-тесты: `SHTORM_TEST_ONNX_BASE/VOICE/FFMPEG/VOICE_P2B3`, проектные модели по умолчанию, явный SKIP | Windows-константы `C:\…` | real-тесты запущены на macOS; в отчёте различаются executed/skipped (§5) |
-| **R9** Med | `dfe4c30` | process-global `SHTORM_GUI_RAM_ASSUME_MB` не читается тестовой сборкой; thread-local `inject_caps`/`detect_measured` | env видели параллельные тесты | RAM-тесты job и real-тесты на инъекции; параллельный прогон зелёный |
+| **R9** Med | `dfe4c30` | process-global `SHTORM_GUI_RAM_ASSUME_MB` не читается тестовой сборкой; thread-local `inject_caps` и `with_real_measurement` (B2) | env видели параллельные тесты | RAM-тесты job и real-тесты на инъекции/реальном режиме; параллельный прогон зелёный |
 | **R10** Low | `0ba3a39` | `decide_topology` тотален при P/W=0; job-API отвергает нули до topology | `clamp(1,0)` паниковал | `invalid_parallel_config_rejected_explicitly` |
 | **R11** Low | `0ba3a39`, `35655f6` | `MAX_IPC_WORKERS = 256` — единый источник в `hwlimits`, входит в W-диапазоны/клампы GUI | 4096 воркеров × 5 сессий | `protocol_worker_limit_is_consistent_with_validation` (N=1024 → W≤256) |
 | **R12** Low | `0ba3a39` | legacy-путь G6.6 использует `par.ort_threads` | T брался из `GuiSettings.threads` | код + существующие real_g67 сравнения |

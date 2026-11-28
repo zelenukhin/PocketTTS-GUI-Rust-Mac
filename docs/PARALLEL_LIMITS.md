@@ -143,8 +143,9 @@ RAM-ограничение) — потолок W=4 этих формул НЕ п
   НЕ читается: сценарии задаются thread-local инъекцией
   (`hwlimits::inject_caps`) — process-global env больше не влияет на
   параллельные тесты (R9);
-- real-тесты используют `hwlimits::detect_measured()` (настоящие
-  измерения) через ту же инъекцию; обычные тесты видят детерминированные
+- real-тесты включают настоящие detect()/detect_fresh() через
+  thread-local `hwlimits::with_real_measurement()` (production-путь, без
+  env); обычные тесты видят детерминированные
   N=8/16 ГиБ (`hwlimits` cfg(test)).
 
 ## 5. Допустимые диапазоны и предупреждения
@@ -274,7 +275,8 @@ RAM-ограничение) — потолок W=4 этих формул НЕ п
 ### 8.3 Реальные прогоны на M1 16 ГБ (Fast FP32, production execute_batch)
 
 `cargo test --release --lib real_g68_m1_matrix -- --ignored --nocapture
---test-threads=1` (реальные измерения RAM через `detect_measured`),
+--test-threads=1` (реальные detect/detect_fresh через
+`with_real_measurement`),
 2 файла × ~3 чанка на конфигурацию; перед каждой — проверка RAM.
 **Ниже — прогоны G6.8 (до G6.8-FIX, старая формула free+inactive+purgeable)**
 — исторические; числа G6.8-FIX см. в `docs/G68_FIX_REPORT.md`.
