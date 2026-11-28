@@ -18,8 +18,9 @@ Untracked-артефакты (в Git не добавлять): `.zcode/`, `logs/
 
 **Состояние (2026-11-28, после этапа G6.8).** `cargo fmt` чист;
 `cargo clippy --all-targets` — 0 предупреждений; `cargo test` —
-**340 прошли / 0 упали** (18 ignored — тяжёлые real/fake-батареи;
-было 317). **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
+**340 прошли / 0 упали** (20 ignored — 18 тяжёлых real/fake-батарей +
+2 review-теста G6.8; один флейк нового app-core-теста под нагрузкой —
+R5 в `docs/G68_REVIEW.md`). **G6.8: фиксированные потолки P≤2, W≤2, P×W≤4 сняты** —
 допустимые диапазоны определяются реальными характеристиками компьютера
 (P ≤ N, W ≤ floor(N/P), C ≤ P×W, T 1..16; N — логические ядра ОС);
 на macOS работает оценка доступной RAM (host_statistics64) и жёсткий
@@ -171,6 +172,24 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     процесса + пул 8 воркеров, реальная матрица M1 (Fast FP32, включая
     мультипроцесс; 8-Pocket FP32 на загруженной 16-ГБ машине корректно
     отказаны). Полный отчёт — `docs/PARALLEL_LIMITS.md`.
+11. **G6.8 Review (2026-11-28) — контрольная точка A (PR #1).**
+    Baseline `4cf5b5d`, PR-head `3c8a5d1` (+ review-тесты `0e6dd84`);
+    независимый аудит — **`docs/G68_REVIEW.md`**. Production-код в review
+    не менялся. Ключевые findings: R1 High — каталог P>1 теряет
+    `char_rules` (WAV зависит от P; красный real-тест
+    `real_g68_char_rules_parity_p1_p2`); R2 High — формула доступной RAM
+    `free+inactive+purgeable` дважды считает purgeable (XNU/SDK);
+    R20–R22 High — отмена у точки публикации не отменяет публикацию
+    (G5.1), `Ev::Stopped` одного воркера утекает живым child с Pocket,
+    `mem::forget(PipeServer)` утекает fd listener на каждый child;
+    R5 — флейк app-core-теста `pooled_eight_workers…`; R4/R6–R9,
+    R23–R27 — контрактные/диагностические/тестовые замечания.
+    Доказательства: production-паритет P/W/C на macOS (Fast INT8, T=2) —
+    P1W2C1/P1W2C2/P2W1C2 побайтово равны (734 924 байта, SHA
+    `ec371975…`); CLI smoke (короткий текст) — SHA `49a8ad38…`;
+    `cargo test --workspace` 340/0/20 ignored (один флейк в 13 прогонах),
+    fmt/clippy чисты. **Следующий шаг — G6.8 FIX только после внешней
+    приёмки; PR не сливать.**
 
 ## Исследование CoreML/MLX (B1–B5) — завершено 2026-11-15
 
