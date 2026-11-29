@@ -34,10 +34,10 @@ for item in "${shuffled[@]}"; do
       SHTORM_G69_TSV="$tsv" \
       cargo test -p pockettts-gui-rust --release --lib real_g69_matrix \
         -- --ignored --nocapture --test-threads=1 2>&1) || true
-    echo "$log" | grep -E "P=.*r$rep:|SKIP_RAM|ABORTED|error" | tail -2
-    if echo "$log" | grep -q "SKIP_RAM"; then sleep 8; continue; fi
+    echo "$log" | grep -E "P=.*r$rep:|SKIP_PRESSURE|ABORTED|error" | tail -2
+    if echo "$log" | grep -q "SKIP_PRESSURE"; then sleep 8; continue; fi
     ok=1; break
   done
-  (( ok == 1 )) || echo "NOTE: $group P=$cfg r$rep SKIP_RAM/$retries" >&2
+  (( ok == 1 )) || echo "NOTE: $group P=$cfg r$rep SKIP_PRESSURE/$retries" >&2
 done
 echo "--- $group final TSV: $tsv"

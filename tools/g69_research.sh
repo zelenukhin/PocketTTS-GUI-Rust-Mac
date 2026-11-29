@@ -1,9 +1,10 @@
 #!/bin/zsh
 # G6.9 Research runner: production execute_batch, one group at a time.
-# Не убивает сторонние процессы, не обходит RAM admission, не меняет
-# системные настройки. При нехватке RAM кейсы помечаются SKIP_RAM.
+# Не убивает сторонние процессы, не меняет системные настройки. Оценка RAM
+# кейсы не исключает (RAM ADVISORY HOTFIX); SKIP_PRESSURE — исследовательский
+# стоп по реальным сигналам (давление памяти ОС critical/unknown, swap).
 #
-#   tools/g69_research.sh gate              # только снимок стенда/admission
+#   tools/g69_research.sh gate              # только снимок стенда/оценка
 #   tools/g69_research.sh smoke fast_int8   # короткий корпус, P1W1C1T4
 #   tools/g69_research.sh run fast          # базовая матрица группы
 #   tools/g69_research.sh run-all           # базовые матрицы всех групп
