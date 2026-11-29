@@ -279,22 +279,29 @@ impl ParallelProfile {
     }
 }
 
-/// RAM ADVISORY HOTFIX (PR №3): цель профиля «Производительный» для
-/// Fast FP32 на измеренном N=8 — (W, T). До PR №3 совпадала с Optimal, но
-/// обоснование было ложным: кандидаты 3P/4P отсекались жёстким RAM-допуском
-/// по эвристической оценке (SKIP_RAM), а не измерениями. Повторное matched-
-/// исследование на 124-чанковом корпусе при обычной фоновой нагрузке (3
-/// перемешанных блока): лучший кандидат P1W4C4T2 — медиана +3.3%, блоки
-/// +17.4/−16.0/+3.3% (противоречиво) при TTFC 9.7 c против 4.4 c и RSS
-/// +0.9 ГиБ; P2W2C4T2/P2W1C2T2/P1W4C4T1 медленнее Optimal. Устойчивого
-/// выигрыша ≥10% нет — Productive=Optimal и это уже измеренный факт
-/// (docs/RAM_ADVISORY_HOTFIX.md §6).
-pub(crate) const FAST_FP32_N8_PRODUCTIVE: (u32, u32) = (2, 2);
-/// Краткое объяснение цели для диагностики профиля в GUI.
+/// PRODUCTIVE MAX THROUGHPUT (PR №5): измеренная на M1 (8 логических ядер,
+/// 16 ГиБ) точка профиля «Производительный» для N=8 — (W, T); C=W, P=1.
+/// Метод: production `execute_batch`, long-корпус 124 чанка, matched-блоки
+/// (3 валидных повтора), медиана throughput `audio_s/wall_s`. Прежнее
+/// правило «прирост ≥10% иначе Productive=Optimal» отменено: профиль
+/// выбирает максимум измеренной медианной throughput, даже если выигрыш
+/// небольшой, а RSS/TTFC выше. Доказательства и разброс —
+/// `docs/PRODUCTIVE_MAX_THROUGHPUT.md`.
+pub(crate) const FAST_FP32_N8_PRODUCTIVE: (u32, u32) = (4, 2);
+pub(crate) const FAST_INT8_N8_PRODUCTIVE: (u32, u32) = (4, 4);
+pub(crate) const SLOW_FP32_N8_PRODUCTIVE: (u32, u32) = (4, 2);
+pub(crate) const SLOW_INT8_N8_PRODUCTIVE: (u32, u32) = (4, 2);
+
+/// Короткие объяснения цели для диагностики профиля в GUI (без
+/// benchmark-таблиц; числа — в docs/PRODUCTIVE_MAX_THROUGHPUT.md).
 pub(crate) const FAST_FP32_N8_PRODUCTIVE_NOTE: &str =
-    "Fast FP32 N=8: Productive=Optimal W2/T2 — 3P/4P измерены при обычной \
-     нагрузке: лучший P1W4C4T2 +3.3% медиана (блоки +17/−16% — противоречиво) \
-     при TTFC ×2.2 и RSS +0.9 ГиБ; устойчивого ≥10% нет";
+    "N=8: максимум измеренной медианной throughput — 4 Pocket/T2";
+pub(crate) const FAST_INT8_N8_PRODUCTIVE_NOTE: &str =
+    "N=8: максимум измеренной медианной throughput — 4 Pocket/T4";
+pub(crate) const SLOW_FP32_N8_PRODUCTIVE_NOTE: &str =
+    "N=8: максимум измеренной медианной throughput — 4 Pocket/T2";
+pub(crate) const SLOW_INT8_N8_PRODUCTIVE_NOTE: &str =
+    "N=8: максимум измеренной медианной throughput — 4 Pocket/T2";
 
 /// G6.6/G6.7: единая модель параллельной обработки.
 ///
@@ -413,37 +420,41 @@ impl ParallelSettings {
         )
     }
 
-    /// G6.10 / RAM ADVISORY HOTFIX (PR №3): единая ЧИСТАЯ функция выбора
-    /// автоматического профиля.
+    /// G6.10 / RAM ADVISORY HOTFIX (PR №3) / PRODUCTIVE MAX THROUGHPUT
+    /// (PR №5): единая ЧИСТАЯ функция выбора автоматического профиля.
     ///
     /// Цель определяется ТОЛЬКО процессором (N), моделью и точностью — от
     /// мгновенной оценки доступной RAM она НЕ зависит: при каждом явном
     /// клике, на first-run и при смене модели (не Custom) применяются целевые
     /// CPU-valid значения. Предупреждение о RAM — отдельный механизм
     /// (`hwlimits::assess_ram`), он никогда не урезает профиль и не
-    /// пересчитывается между кадрами/во время задания. P>1 автоматические
-    /// профили не выбирают: контролируемые matched-серии M1 не показали
-    /// устойчивого преимущества IPC-топологий; ручной режим P>1 не ограничен.
+    /// пересчитывается между кадрами/во время задания.
     ///
-    /// Целевые значения:
-    /// - Optimal: W = clamp(floor(N/4), 1, 4), C=W;
-    ///   Fast FP32 — T2 на измеренном N=8, иначе T=clamp(N,1,4);
-    ///   Fast INT8 — T=clamp(N,1,3); Slow/Custom — T=clamp(N,1,4);
-    /// - Productive: W_prod = max(W_opt, clamp(floor(N/2), 1, 4)),
-    ///   T = clamp(N/W_prod, 1, T_cap), T_cap=3 для INT8 и 4 иначе.
+    /// «Оптимальный» — баланс скорости, RAM и времени первого результата;
+    /// формулы G6.10 сохранены без изменений.
     ///
-    /// Измеренные исключения N=8 (M1, 16 ГиБ): Fast INT8 Productive —
-    /// W4/T2 (+14% throughput, RTF −12.3%, 3/3 блока); Fast FP32 Productive =
-    /// Optimal — см. `FAST_FP32_N8_PRODUCTIVE_NOTE`; Slow FP32/Custom —
-    /// W1/T4 (2P/T4 throughput +9.5% <10% при худших TTFC/RAM), Slow INT8 —
-    /// W2/T4 (+35% против 1P/T4); для Slow Productive=Optimal. Для остальных
-    /// N — общие формулы, явная экстраполяция, не обещание оптимальности.
+    /// «Производительный» (PR №5) — максимум ИЗМЕРЕННОЙ медианной
+    /// throughput длительного синтеза (`audio_s/wall_s`, startup включён).
+    /// Порог «≥10% иначе Optimal» отменён: небольшой устойчивый выигрыш
+    /// достаточен; рост RSS/TTFC сам по себе не отклоняет более быстрый
+    /// валидный вариант; SKIP/ABORT/FAIL и единичный рекорд не побеждают.
+    /// При близких медианах выбирается более простой уже проверенный
+    /// вариант, разброс сообщается в docs/PRODUCTIVE_MAX_THROUGHPUT.md.
     ///
-    /// Единственное ограничение цели — жёсткий CPU-предел
-    /// W ≤ floor(N/P) (`max_workers_per_process(1)`). Если им урезан целевой
-    /// Productive, применяется конфигурация Optimal (промежуточный W/T не
-    /// подтверждён matched-данными), а намерение Productive сохраняется в
-    /// `profile` и `target`.
+    /// Измеренная точка N=8 (M1, 8 лог. ядер, long 124 чанка, 3
+    /// matched-блока): Fast FP32 — W4/T2 (W3/T3 и W4/T4 в пределах шума),
+    /// Fast INT8 — W4/T4, Slow FP32 — W4/T2, Slow INT8 — W4/T2. Для N≠8 W и
+    /// T масштабируются пропорционально N от этой точки
+    /// (`W = clamp(round(W8·N/8), 1, 4)`,
+    /// `T = clamp(max(round(T8·N/8), ceil(N/W)), 1, 4)`) — это явная
+    /// экстраполяция, а не измерение другого CPU; N=8 воспроизводится
+    /// точно. Неизвестная ONNX-модель (`Custom`) не получает Fast/Slow-
+    /// эвристику: Productive=Optimal (консервативно).
+    ///
+    /// P=1: matched-серии P2W2/P2W1/P4W1 не были быстрее in-process
+    /// чанк-пула; ручной P>1 не ограничен. C=W. Единственное ограничение
+    /// цели — жёсткий CPU-предел W ≤ floor(N/P)
+    /// (`max_workers_per_process(1)`); RAM не влияет.
     pub fn select_preset(
         profile: ParallelProfile,
         model: ModelChoice,
@@ -455,17 +466,15 @@ impl ParallelSettings {
         let n = caps.logical_cpus.max(1);
         let fast = matches!(model, ModelChoice::Fast | ModelChoice::FastInt8);
         let w_opt = (n / 4).clamp(1, 4);
-        let w_prod = w_opt.max((n / 2).clamp(1, 4));
         let fast_int8 = matches!(model, ModelChoice::FastInt8);
         let fast_fp32 = matches!(model, ModelChoice::Fast);
         let slow_int8 = matches!(model, ModelChoice::SlowInt8);
-        // G6.10 matched N=8:
+        // G6.10 matched N=8 (Optimal не менялся):
         // - Fast FP32: T2 при 2P равен T4 по throughput (0.3679/0.3676),
         //   но TTFC 5.94/8.07 c и CPU ниже; 1P T2 уступает T4 4.6% (<10%).
         //   Для N!=8 — T=clamp(N,1,4).
         // - Fast INT8: T3 (1P +13.5%, 2P ≈T4 при меньшем CPU).
         // - Slow/Custom: T4.
-        let t_cap = if fast_int8 { 3 } else { 4 };
         let t_opt = if fast_int8 {
             n.clamp(1, 3)
         } else if fast_fp32 {
@@ -488,43 +497,49 @@ impl ParallelSettings {
         let (target_w, target_t) = match profile {
             ParallelProfile::Optimal if fast => (w_opt, t_opt),
             ParallelProfile::Optimal => (slow_w, t_opt),
-            ParallelProfile::Productive if !fast => {
-                reasons.push(if n == 8 && slow_int8 {
-                    "Slow INT8 N=8: Optimal W2/T4 (matched +35% к 1P/T4); \
-                     4P matched нет; Productive=Optimal"
-                        .to_string()
-                } else if n == 8 {
-                    "Slow FP32/Custom N=8: 2P/T4 throughput +9.5% <10% при худших \
-                     TTFC/RAM; Optimal W1/T4; Productive=Optimal"
-                        .to_string()
-                } else {
-                    "медленная/неизвестная модель: W ≤ 2, T=4 — консервативная \
-                     экстраполяция; Productive=Optimal"
-                        .to_string()
-                });
-                (slow_w, t_opt)
-            }
-            ParallelProfile::Productive if n == 8 && fast_fp32 => {
-                reasons.push(FAST_FP32_N8_PRODUCTIVE_NOTE.to_string());
-                if FAST_FP32_N8_PRODUCTIVE == (w_opt, t_opt) {
-                    reasons.push("цель совпадает с Optimal".to_string());
-                }
-                FAST_FP32_N8_PRODUCTIVE
-            }
             ParallelProfile::Productive => {
-                let w = w_prod;
-                let t = (n / w).clamp(1, t_cap);
-                if fast_int8 && n == 8 {
-                    reasons.push(
-                        "Fast INT8 N=8: 4P/T2 throughput +14% к 2P/T3 \
-                         (RTF −12.3%), 3/3 блока"
-                            .to_string(),
-                    );
+                let measured = match model {
+                    ModelChoice::Fast => {
+                        Some((FAST_FP32_N8_PRODUCTIVE, FAST_FP32_N8_PRODUCTIVE_NOTE))
+                    }
+                    ModelChoice::FastInt8 => {
+                        Some((FAST_INT8_N8_PRODUCTIVE, FAST_INT8_N8_PRODUCTIVE_NOTE))
+                    }
+                    ModelChoice::Slow => {
+                        Some((SLOW_FP32_N8_PRODUCTIVE, SLOW_FP32_N8_PRODUCTIVE_NOTE))
+                    }
+                    ModelChoice::SlowInt8 => {
+                        Some((SLOW_INT8_N8_PRODUCTIVE, SLOW_INT8_N8_PRODUCTIVE_NOTE))
+                    }
+                    // Неизвестная модель: Fast/Slow-числа не переносятся.
+                    ModelChoice::Custom => None,
+                };
+                match measured {
+                    Some(((w8, t8), note)) => {
+                        // Пропорциональная экстраполяция от измеренной
+                        // точки N=8; потолки 4/4, T не ниже заполнения ядер.
+                        let w = ((w8 as f64 * n as f64 / 8.0).round() as u32).clamp(1, 4);
+                        let t_floor = n.div_ceil(w).clamp(1, 4);
+                        let t = ((t8 as f64 * n as f64 / 8.0).round() as u32)
+                            .max(t_floor)
+                            .clamp(1, 4);
+                        if n == 8 {
+                            reasons.push(note.to_string());
+                        } else {
+                            reasons.push(format!(
+                                "N={n}: экстраполяция от измеренной точки N=8 \
+                                 (W{w}/T{t}); не измерение другого CPU"
+                            ));
+                        }
+                        (w, t)
+                    }
+                    None => {
+                        reasons.push(
+                            "неизвестная модель: Productive=Optimal (консервативно)".to_string(),
+                        );
+                        (slow_w, t_opt)
+                    }
                 }
-                if w == w_opt && t == t_opt {
-                    reasons.push("W_prod=W_opt: цель совпадает с Optimal".to_string());
-                }
-                (w, t)
             }
             ParallelProfile::Custom => unreachable!("Custom обработан выше"),
         };
@@ -536,8 +551,8 @@ impl ParallelSettings {
         } else {
             reasons.push(format!("CPU: W ≤ {cpu_w} при N={n}, P=1"));
             if profile == ParallelProfile::Productive {
-                // Промежуточный W/T для Productive не подтверждён matched-серией:
-                // применяется Optimal (с его W/T), намерение сохраняется.
+                // Цель Productive не помещается в W-предел — применяется
+                // проверенный Optimal; намерение сохраняется в profile/target.
                 let opt = Self::select_preset(ParallelProfile::Optimal, model, caps)
                     .expect("Optimal-профиль всегда существует");
                 reasons.push(format!(
@@ -592,11 +607,11 @@ impl ParallelSettings {
     }
 }
 
-/// G6.10: результат выбора автоматического профиля. `target` — цель по
-/// процессору/модели/точности, `settings` — конфигурация к применению (равна
-/// цели, кроме случая, когда цель Productive превышает жёсткий CPU-предел
-/// W). Оценка RAM на выбор не влияет (RAM ADVISORY HOTFIX): профиль всегда
-/// доступен, предупреждение о памяти — отдельный механизм.
+/// G6.10/PR №5: результат выбора автоматического профиля. `target` — цель
+/// по процессору/модели/точности, `settings` — конфигурация к применению
+/// (равна цели, кроме случая, когда цель Productive превышает жёсткий
+/// CPU-предел W). Оценка RAM на выбор не влияет (RAM ADVISORY HOTFIX):
+/// профиль всегда доступен, предупреждение о памяти — отдельный механизм.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresetSelection {
     pub settings: ParallelSettings,
@@ -1598,7 +1613,8 @@ mod tests {
             ),
             (2, 3)
         );
-        // G6.10: на измеренном N=8 Productive=Optimal (нет ≥10% у 4 Pocket)
+        // PR №5: Productive = максимум измеренной медианной throughput;
+        // измеренная точка N=8 для Fast FP32 — W4/T2.
         let prod = ParallelSettings::select_preset(ParallelProfile::Productive, fast, &caps8)
             .expect("авто-профиль");
         assert_eq!(
@@ -1608,8 +1624,8 @@ mod tests {
                 prod.settings.max_concurrent_chunks,
                 prod.settings.ort_threads
             ),
-            (1, 2, 2, 2),
-            "Fast FP32 Productive=Optimal по tuple (profile отличается)"
+            (1, 4, 4, 2),
+            "Fast FP32 Productive N=8: W4/T2 (PR №5)"
         );
         assert!(prod.reasons.iter().any(|r| r.contains("N=8")));
         let prod_i8 = ParallelSettings::select_preset(
@@ -1624,10 +1640,10 @@ mod tests {
                 prod_i8.settings.max_concurrent_chunks,
                 prod_i8.settings.ort_threads
             ),
-            (4, 4, 2),
-            "Fast INT8 Productive: 4P/T2 (throughput +14% к 2P/T3)"
+            (4, 4, 4),
+            "Fast INT8 Productive N=8: W4/T4 (PR №5)"
         );
-        assert!(prod_i8.reasons.iter().any(|r| r.contains("12.3")));
+        assert!(prod_i8.reasons.iter().any(|r| r.contains("N=8")));
 
         // Малое N: T не превышает N; W ≥ 1.
         let caps2 = crate::hwlimits::HardwareCapabilities::new(2, None, None);
@@ -1654,7 +1670,7 @@ mod tests {
             for (profile, model, w, t) in [
                 (ParallelProfile::Optimal, fast, 2u32, 2u32),
                 (ParallelProfile::Optimal, ModelChoice::FastInt8, 2, 3),
-                (ParallelProfile::Productive, ModelChoice::FastInt8, 4, 2),
+                (ParallelProfile::Productive, ModelChoice::FastInt8, 4, 4),
             ] {
                 let sel = ParallelSettings::select_preset(profile, model, &caps).unwrap();
                 assert_eq!(
@@ -1667,45 +1683,49 @@ mod tests {
             }
         }
 
-        // Slow/Custom N=8: FP32/Custom — измеренный W1/T4, Slow INT8 —
-        // W2/T4 (+35% против 1P); Productive=Optimal.
-        for (slow, w) in [
-            (ModelChoice::Slow, 1),
-            (ModelChoice::SlowInt8, 2),
-            (ModelChoice::Custom, 1),
+        // PR №5: Slow FP32/INT8 Productive различаются с Optimal; для
+        // неизвестной модели (Custom) Productive=Optimal (консервативно).
+        for (slow, opt_w, prod_w, prod_t) in [
+            (ModelChoice::Slow, 1u32, 4u32, 2u32),
+            (ModelChoice::SlowInt8, 2, 4, 2),
+            (ModelChoice::Custom, 1, 1, 4),
         ] {
             let o =
                 ParallelSettings::select_preset(ParallelProfile::Optimal, slow, &caps8).unwrap();
             assert_eq!(
                 (o.target.workers_per_process, o.target.ort_threads),
-                (w, 4),
-                "{slow:?}"
+                (opt_w, 4),
+                "{slow:?}: Optimal не менялся"
             );
             let p =
                 ParallelSettings::select_preset(ParallelProfile::Productive, slow, &caps8).unwrap();
             assert_eq!(
                 (
-                    p.settings.processes,
-                    p.settings.workers_per_process,
-                    p.settings.max_concurrent_chunks,
-                    p.settings.ort_threads
+                    p.target.processes,
+                    p.target.workers_per_process,
+                    p.target.max_concurrent_chunks,
+                    p.target.ort_threads
                 ),
-                (
-                    o.settings.processes,
-                    o.settings.workers_per_process,
-                    o.settings.max_concurrent_chunks,
-                    o.settings.ort_threads
-                ),
-                "{slow:?}: Productive=Optimal по tuple"
+                (1, prod_w, prod_w, prod_t),
+                "{slow:?}: Productive PR №5"
             );
-            assert!(p.reasons.iter().any(|r| r.contains("Productive=Optimal")));
+            assert_eq!(p.settings, p.target, "{slow:?}");
+            if slow == ModelChoice::Custom {
+                assert!(
+                    p.reasons.iter().any(|r| r.contains("неизвестная модель")),
+                    "{:?}",
+                    p.reasons
+                );
+            } else {
+                assert!(p.reasons.iter().any(|r| r.contains("N=8")));
+            }
         }
 
-        // Экстраполяция для неизмеренных N: N=10 W_opt2/T4 vs W_prod4/T2;
-        // N=15 — 3/T4 vs 4/T3; N>=16 цели совпадают по CPU-бюджету.
+        // PR №5: экстраполяция Productive W/T ∝ N от измеренной точки N=8
+        // (потолки W≤4/T≤4; T не ниже заполнения ядер). N≠8 — не замеры.
         for (n, ow, ot, pw, pt) in [
-            (10, 2, 4, 4, 2),
-            (15, 3, 4, 4, 3),
+            (10, 2, 4, 4, 3),
+            (15, 3, 4, 4, 4),
             (18, 4, 4, 4, 4),
             (64, 4, 4, 4, 4),
         ] {
@@ -1729,7 +1749,6 @@ mod tests {
         let caps32 = crate::hwlimits::HardwareCapabilities::new(32, sixteen, sixteen);
         let p32 =
             ParallelSettings::select_preset(ParallelProfile::Productive, fast, &caps32).unwrap();
-        let o32 = ParallelSettings::select_preset(ParallelProfile::Optimal, fast, &caps32).unwrap();
         assert_eq!(
             (
                 p32.target.processes,
@@ -1737,18 +1756,13 @@ mod tests {
                 p32.target.max_concurrent_chunks,
                 p32.target.ort_threads
             ),
-            (
-                o32.target.processes,
-                o32.target.workers_per_process,
-                o32.target.max_concurrent_chunks,
-                o32.target.ort_threads
-            ),
-            "Productive=Optimal по tuple (profile отличается)"
+            (1, 4, 4, 4),
+            "N=32 Productive — экстраполяция, потолок W4/T4"
         );
-        assert!(p32.reasons.iter().any(|r| r.contains("совпадает")));
+        assert!(p32.reasons.iter().any(|r| r.contains("N=32")));
 
-        // Fast INT8 Productive: T ≤ 3 на больших N (экстраполяция).
-        for (n, t) in [(15, 3), (18, 3), (32, 3), (64, 3)] {
+        // PR №5: Fast INT8 Productive на больших N — потолок W4/T4.
+        for (n, t) in [(10, 4), (15, 4), (18, 4), (32, 4), (64, 4)] {
             let caps = crate::hwlimits::HardwareCapabilities::new(n, sixteen, sixteen);
             let p = ParallelSettings::select_preset(
                 ParallelProfile::Productive,
@@ -1803,7 +1817,7 @@ mod tests {
     /// §2: цель авто-профиля определяется CPU, моделью и точностью — НЕ
     /// мгновенной оценкой RAM. Даже при available = 2381 / 2867 / 0 МиБ /
     /// неизвестно профиль остаётся доступен, а выбор даёт ровно целевые
-    /// значения (Fast FP32 Optimal W2/T2, Fast INT8 Productive W4/T2).
+    /// значения (Fast FP32 Optimal W2/T2, Fast INT8 Productive W4/T4).
     #[test]
     fn ramh_profile_target_is_independent_of_ram_estimate() {
         let total = Some(16 * 1024);
@@ -1830,7 +1844,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 ramh_tuple(&prod_i8.settings),
-                (1, 4, 4, 2),
+                (1, 4, 4, 4),
                 "Fast INT8 Productive, available={avail:?}"
             );
             assert_eq!(prod_i8.settings, prod_i8.target);
@@ -1886,8 +1900,8 @@ mod tests {
         assert!(s.apply_model_change_profile(ModelChoice::Fast, &low));
         assert_eq!(
             ramh_tuple(&s.parallel_cpu),
-            (1, 4, 4, 2),
-            "Fast INT8 Productive W4/T2 даже при оценке 2381 МиБ"
+            (1, 4, 4, 4),
+            "Fast INT8 Productive W4/T4 даже при оценке 2381 МиБ"
         );
         assert_eq!(s.parallel_cpu.profile, ParallelProfile::Productive);
         // Ручная конфигурация (Custom) при смене модели не пересчитывается.
@@ -1975,7 +1989,7 @@ mod tests {
 
     /// G6.10/D2 + RAM ADVISORY HOTFIX: цель Productive не зависит от оценки
     /// RAM — при любой доступной памяти применяется целевая конфигурация
-    /// (Fast INT8 N=8: W4/T2), а не «effective Optimal».
+    /// (Fast INT8 N=8: W4/T4, PR №5), а не «effective Optimal».
     #[test]
     fn g610_productive_target_independent_of_ram() {
         for avail in [
@@ -1996,7 +2010,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 ramh_tuple(&p.settings),
-                (1, 4, 4, 2),
+                (1, 4, 4, 4),
                 "available={avail:?}: целевой Productive применяется целиком"
             );
             assert_eq!(p.settings, p.target, "available={avail:?}");
@@ -2066,8 +2080,8 @@ mod tests {
                 s.parallel_cpu.max_concurrent_chunks,
                 s.parallel_cpu.ort_threads
             ),
-            (1, 2, 2, 4),
-            "Slow Productive: W ≤ 2, T=4"
+            (1, 4, 4, 3),
+            "Slow Productive N=10: экстраполяция W4/T3"
         );
         assert_eq!(s.parallel_cpu.profile, ParallelProfile::Productive);
         assert!(!s.apply_model_change_profile(ModelChoice::Slow, &caps));
@@ -2075,7 +2089,7 @@ mod tests {
         s.model = ModelChoice::Fast;
         s.parallel_cpu.profile = ParallelProfile::Custom;
         assert!(!s.apply_model_change_profile(ModelChoice::Slow, &caps));
-        assert_eq!(s.parallel_cpu.workers_per_process, 2);
+        assert_eq!(s.parallel_cpu.workers_per_process, 4);
     }
 
     /// G6.10/D2 + RAM ADVISORY HOTFIX: смена модели при низкой оценке RAM
@@ -2097,8 +2111,8 @@ mod tests {
         assert!(s.apply_model_change_profile(ModelChoice::Fast, &caps));
         assert_eq!(
             ramh_tuple(&s.parallel_cpu),
-            (1, 4, 4, 2),
-            "Fast INT8 Productive W4/T2 даже при оценке 2381 МиБ"
+            (1, 4, 4, 4),
+            "Fast INT8 Productive W4/T4 даже при оценке 2381 МиБ"
         );
         assert_eq!(s.parallel_cpu.profile, ParallelProfile::Productive);
         // Fast FP32 Productive — своя цель для N=8.
@@ -2110,10 +2124,13 @@ mod tests {
             (1, w, w, t),
             "Fast FP32 Productive N=8"
         );
-        // Переключение на Slow при той же оценке: Slow Productive = W1/T4.
+        // Fast FP32 и Slow FP32 имеют одинаковую измеренную цель W4/T2,
+        // поэтому без изменения параметров смена модели конфигурацию не
+        // меняет. Проверяем применение цели после тестового изменения T.
+        s.parallel_cpu.ort_threads = 1;
         s.model = ModelChoice::Slow;
         assert!(s.apply_model_change_profile(ModelChoice::Fast, &caps));
-        assert_eq!(ramh_tuple(&s.parallel_cpu), (1, 1, 1, 4));
+        assert_eq!(ramh_tuple(&s.parallel_cpu), (1, 4, 4, 2));
         assert_eq!(s.parallel_cpu.profile, ParallelProfile::Productive);
     }
 
