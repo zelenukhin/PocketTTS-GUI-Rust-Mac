@@ -102,7 +102,9 @@ macOS-кода удалена (198ac30). Оперативное состояни
   `overwrite_existing`; G6.8 — ParallelSettings клампятся по реальным
   характеристикам через `hwlimits`; G6.10 — профиль как намерение,
   единая `select_preset(profile, model, caps)` (target/effective,
-  RAM/CPU-причины, Slow/Custom), legacy-миграция без `profile`),
+  RAM/CPU-причины, Slow/Custom; FirstRun применяет новый Optimal,
+  Productive при урезании → effective Optimal), legacy-миграция без
+  `profile`),
   `hwlimits.rs` (G6.8: ЕДИНАЯ модель аппаратных ограничений P/W/C/T —
   `HardwareCapabilities::detect`/`detect_fresh` (N = available_parallelism;
   macOS RAM — bounded-эвристика G6.8-FIX/B1: sysctl hw.memsize +

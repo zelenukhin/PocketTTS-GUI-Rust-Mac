@@ -1602,9 +1602,14 @@ mod tests {
         assert!(s.free_pages > 0);
         assert!(s.external_pages > 0);
         assert_ne!(s.pressure, MemoryPressure::Unknown, "давление читается");
-        // purgeable не влияет на итог (R2) — модель уже проверена above;
-        // здесь достаточно, что снимок даёт те же поля, что и оценка.
-        assert_eq!(estimate_available_mb_pure(&s), avail);
+        // purgeable не влияет на итог (R2) — модель уже проверена above.
+        // Не сравниваем с `avail` от ДРУГОГО замера: память между двумя
+        // вызовами может измениться (фоновые приложения). Проверяем
+        // согласованность чистой оценки с ЭТИМ снимком.
+        let est = estimate_available_mb_pure(&s);
+        assert!(est <= total, "оценка ≤ установленной RAM");
+        let free_mb = s.free_pages.saturating_mul(s.page_size) / (1024 * 1024);
+        assert!(est >= free_mb, "оценка не ниже free этого снимка");
     }
 
     /// detect() в тестовых сборках крейта: детерминированные

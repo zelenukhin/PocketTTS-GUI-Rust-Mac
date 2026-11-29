@@ -76,10 +76,13 @@ N_configured = P × W;  N_loaded = min(W, C) при P=1;  P × W при P>1
 C=W, T по matched-правилам (Fast FP32 T2 на N=8, Fast INT8 T3,
 Productive — CPU-бюджет; Slow — измеренные W/T), RAM-лимит
 target→effective, `available=false`, если не помещается даже 1 Pocket.
-Профиль — намерение пользователя, ручная правка → Custom; legacy JSON
-без `profile` мигрирует по старым canonical tuple. Подробности и
-таблицы — `docs/G610_PROFILES.md`. `C×T>N` остаётся неблокирующим
-предупреждением; фиксированные потолки 2/4 не возвращаются.
+Productive при RAM/CPU-урезании переходит на effective Optimal (target и
+profile Productive сохраняются в диагностике); FirstRun применяет
+новый Optimal один раз, сохранённые JSON не мигрируют молча. Профиль —
+намерение пользователя, ручная правка → Custom; legacy JSON без
+`profile` мигрирует по старым canonical tuple. Подробности и таблицы —
+`docs/G610_PROFILES.md`. `C×T>N` остаётся неблокирующим предупреждением;
+фиксированные потолки 2/4 не возвращаются.
 
 ## 4. Оценка RAM
 
@@ -212,7 +215,10 @@ target→effective, `available=false`, если не помещается даж
   `legacy_profile_for_tuple`, миграция конфигов без `profile`.
 - `crates/gui/src/app.rs` — динамические диапазоны/подсказки/предупреждения,
   бюджет и RAM в инфо-строках, аппаратный кламп при загрузке конфига с
-  диагностикой, тесты headless-кадров и переноса конфигов.
+  диагностикой; G6.10 — FirstRun применяет новый Optimal один раз,
+  сохранённый старый авто-профиль получает подсказку (без молчаливой
+  миграции), смена модели применяет effective settings; тесты
+  headless-кадров/FirstRun/restart/переноса конфигов.
 - `crates/gui/src/job.rs` — `hardware_ram_preflight` + вызовы
   (одиночный/пакет), реальная матрица M1 (ignored), тесты отказа.
 - `crates/gui/src/hybrid.rs` — `MAX_IPC_WORKERS` вместо `1..=8`; G6.8-FIX:
@@ -380,11 +386,13 @@ P2W2C4T2, P4W1C4T2, P4W2C8T1, P1W8C8T1, P8W1C8T1. Доступная RAM на
   модели/ORT/дети)**: P1W2C2T4, P3W1C3T2, P4W1C4T2, P2W1C2T2 — синтез,
   порядок, Pocket-счётчики, публикация; отказы RAM для 8-Pocket и
   тяжёлых конфигураций с реальными числами.
-- **G6.10 matched (M1, production execute_batch)**: 76 валидных / 31
-  SKIP (длинные серии + short/memory); Fast FP32 T2, Fast INT8 T3,
-  Fast INT8 Productive 4P/T2 (+12.3%, 3/3 блока), Slow FP32 W1/T4,
-  Slow INT8 W2/T4; FP32 3P/4P не допускались. Отчёт
-  `docs/G610_PROFILES.md`, TSV `docs/G610_MATCHED.tsv`.
+- **G6.10 matched (M1, production execute_batch)**: 82 валидных / 31
+  SKIP (включая D3 W2/T2 vs W1/T4, short/memory); Fast FP32 W2/T2
+  (D3 throughput +22.7% к W1/T4), Fast INT8 T3, Fast INT8 Productive
+  4P/T2 (+14%, 3/3 блока), Slow FP32 W1/T4, Slow INT8 W2/T4; FP32 3P/4P
+  не допускались. Отчёт `docs/G610_PROFILES.md`, TSV
+  `docs/G610_MATCHED.tsv`. D-final parity P1W2C2T2↔P2W1C2T2 и R1 INT8
+  SHA совпали с G6.9.
 - **Только fake-движок / реальные дочерние процессы**: P4W2C8, P8W1C8,
   10/18 процессов, гибель процесса, C=1, отмена; E2E fake не грузит
   ONNX — проверяется диспетчер/IPC/жизненный цикл.
@@ -399,8 +407,10 @@ P2W2C4T2, P4W1C4T2, P4W2C8T1, P1W8C8T1, P8W1C8T1. Доступная RAM на
   (медианы/разброс, production execute_batch); числа действительны для
   M1/16 ГиБ и не переносятся количественно на M5/другие CPU. RTF
   реальных прогонов (0.27–0.31) — контроль работоспособности, не сравнение
-  конфигураций. Ранее известное (M1, out/parallel_bench): W4/T1 не
-  быстрее W2/T4 — профили по-прежнему НЕ перенастраивались.
+  конфигураций. G6.10 перенастроил профили по matched-данным
+  (Fast FP32 W2/T2, Fast INT8 W2/T3, Productive INT8 4P/T2; Slow
+  W1/T4 или W2/T4); старые W4/T1 и P1W2C2T4 не объявляются
+  оптимальными без новых данных.
 
 ## 11. Вопросы для будущего исследования производительности
 

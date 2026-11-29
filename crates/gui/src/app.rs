@@ -414,6 +414,46 @@ impl ShtormApp {
         if !parallel_note.is_empty() {
             note = format!("{note}; {parallel_note}");
         }
+        // G6.10/D1: новый конфиг (FirstRun) один раз получает актуальный
+        // Optimal по текущей модели/точности/caps. Сохранённые JSON НЕ
+        // мигрируются молча: старый авто-профиль лишь получает подсказку
+        // нажать профиль. Unreadable не трогаем — файл защищён.
+        let mut profile_note = String::new();
+        if settings_load == SettingsLoadState::FirstRun {
+            let caps = crate::hwlimits::HardwareCapabilities::detect();
+            if let Some(sel) = settings.initialize_first_run_profile(&caps) {
+                profile_note = format!(
+                    "новый профиль {} применён: {}",
+                    settings.parallel_cpu.profile.label(),
+                    sel.diagnostics_line()
+                );
+            }
+        } else if settings_load == SettingsLoadState::Loaded {
+            let caps = crate::hwlimits::HardwareCapabilities::detect();
+            if let Some(sel) = crate::settings::ParallelSettings::select_preset(
+                settings.parallel_cpu.profile,
+                settings.model,
+                &caps,
+            ) {
+                let saved = settings.parallel_cpu;
+                let target = sel.target;
+                if saved.processes != target.processes
+                    || saved.workers_per_process != target.workers_per_process
+                    || saved.max_concurrent_chunks != target.max_concurrent_chunks
+                    || saved.ort_threads != target.ort_threads
+                {
+                    profile_note = format!(
+                        "сохранён профиль {} со старыми P/W/C/T; новые параметры не \
+                         применены автоматически — нажмите «{}» для обновления",
+                        saved.profile.label(),
+                        saved.profile.label()
+                    );
+                }
+            }
+        }
+        if !profile_note.is_empty() {
+            note = format!("{note}; {profile_note}");
+        }
         // R6: заметка видна не только по наведению на бейдж, но и в журнале.
         let log = if parallel_note.is_empty() {
             String::new()
@@ -3305,6 +3345,112 @@ mod tests {
             reloaded.extra.get("future_key"),
             Some(&serde_json::json!({"x": 1})),
             "A6: неизвестный ключ пережил автосохранение"
+        );
+    }
+
+    /// G6.10/D1: первый запуск без конфига применяет актуальный Optimal
+    /// (Fast FP32 W2/T2 на N=8), а не исторический дефолт W2/T4.
+    #[test]
+    fn first_run_applies_current_optimal_profile() {
+        let conf = close_sandbox("firstrun_current");
+        let app = ShtormApp::with_conf_path(conf);
+        assert_eq!(app.settings_load, crate::app::SettingsLoadState::FirstRun);
+        assert_eq!(
+            app.settings.parallel_cpu.profile,
+            crate::settings::ParallelProfile::Optimal
+        );
+        assert_eq!(
+            (
+                app.settings.parallel_cpu.processes,
+                app.settings.parallel_cpu.workers_per_process,
+                app.settings.parallel_cpu.max_concurrent_chunks,
+                app.settings.parallel_cpu.ort_threads
+            ),
+            (1, 1, 1, 4),
+            "FirstRun: default Slow Optimal W1/T4"
+        );
+        assert!(
+            app.load_note.contains("новый профиль"),
+            "диагностика первого запуска: {}",
+            app.load_note
+        );
+        assert!(app.load_note.contains("P1 W1 C1 T4"), "{}", app.load_note);
+    }
+
+    /// G6.10/D1: сохранённый старый авто-профиль не мигрируется молча;
+    /// показывается подсказка нажать профиль. Custom не трогается.
+    #[test]
+    fn loaded_auto_profile_is_not_silently_migrated() {
+        let conf = close_sandbox("loaded_old_auto");
+        std::fs::write(
+            &conf,
+            r#"{"parallel_cpu":{"profile":"Optimal","processes":1,"workers_per_process":2,"max_concurrent_chunks":2,"ort_threads":4}}"#,
+        )
+        .unwrap();
+        let app = ShtormApp::with_conf_path(conf.clone());
+        assert_eq!(app.settings_load, crate::app::SettingsLoadState::Loaded);
+        assert_eq!(
+            (
+                app.settings.parallel_cpu.workers_per_process,
+                app.settings.parallel_cpu.ort_threads
+            ),
+            (2, 4),
+            "старые P/W/C/T сохранены"
+        );
+        assert!(
+            app.load_note.contains("не применены") && app.load_note.contains("нажмите"),
+            "подсказка: {}",
+            app.load_note
+        );
+
+        let custom = close_sandbox("loaded_custom");
+        std::fs::write(
+            &custom,
+            r#"{"parallel_cpu":{"profile":"Custom","processes":1,"workers_per_process":1,"max_concurrent_chunks":1,"ort_threads":4}}"#,
+        )
+        .unwrap();
+        let app_custom = ShtormApp::with_conf_path(custom);
+        assert_eq!(
+            app_custom.settings.parallel_cpu.profile,
+            crate::settings::ParallelProfile::Custom
+        );
+        assert_eq!(app_custom.settings.parallel_cpu.workers_per_process, 1);
+        assert!(
+            !app_custom.load_note.contains("не применены"),
+            "Custom не получает preset-подсказку: {}",
+            app_custom.load_note
+        );
+    }
+
+    /// G6.10/D1: выбранный FirstRun-профиль сохраняется штатным закрытием
+    /// и переживает перезапуск как явный сохранённый tuple.
+    #[test]
+    fn first_run_profile_survives_restart() {
+        let conf = close_sandbox("firstrun_restart");
+        let mut app = ShtormApp::with_conf_path(conf.clone());
+        assert_eq!(
+            (
+                app.settings.parallel_cpu.workers_per_process,
+                app.settings.parallel_cpu.ort_threads
+            ),
+            (1, 4)
+        );
+        let cmds = close_frame(&mut app, true);
+        assert!(has_close(&cmds), "фактическое закрытие отправлено");
+        let app2 = ShtormApp::with_conf_path(conf);
+        assert_eq!(app2.settings_load, crate::app::SettingsLoadState::Loaded);
+        assert_eq!(
+            (
+                app2.settings.parallel_cpu.workers_per_process,
+                app2.settings.parallel_cpu.max_concurrent_chunks,
+                app2.settings.parallel_cpu.ort_threads
+            ),
+            (1, 1, 4),
+            "FirstRun-профиль пережил restart"
+        );
+        assert_eq!(
+            app2.settings.parallel_cpu.profile,
+            crate::settings::ParallelProfile::Optimal
         );
     }
 

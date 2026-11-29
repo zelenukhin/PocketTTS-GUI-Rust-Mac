@@ -104,6 +104,13 @@ struct WState {
     busy: Option<(usize, u64)>,
 }
 
+/// D-final: событие WorkerError/Stopped относится к текущему файлу только
+/// если busy-чанк этого воркера принадлежит именно ему. Позднее событие
+/// предыдущего файла не должно помечать Failed следующий.
+fn busy_matches_file(busy: Option<(usize, u64)>, pos: usize) -> bool {
+    busy.is_some_and(|(p, _)| p == pos)
+}
+
 struct ChildProc {
     child: std::process::Child,
     writer: Arc<crate::ipc::PipeEnd>,
@@ -989,9 +996,7 @@ fn run_one_file(
                             "ВНИМАНИЕ: процесс {ci}, воркер {worker}: {error}"
                         )));
                         let had_busy = workers.iter().any(|w| {
-                            w.ci == ci
-                                && w.wid == worker
-                                && w.busy.is_some_and(|(pos, _)| pos == job.pos)
+                            w.ci == ci && w.wid == worker && busy_matches_file(w.busy, job.pos)
                         });
                         for (wi, w) in workers.iter_mut().enumerate() {
                             if w.ci == ci && w.wid == worker {
@@ -1028,8 +1033,7 @@ fn run_one_file(
                         let mut had_busy = false;
                         if let Some(wi) = workers.iter().position(|w| w.ci == ci && w.wid == worker)
                         {
-                            had_busy =
-                                workers_local_busy[wi].is_some_and(|(pos, _)| pos == job.pos);
+                            had_busy = busy_matches_file(workers_local_busy[wi], job.pos);
                             workers_local_busy[wi] = None;
                             workers[wi].alive = false;
                             workers[wi].ready = false;
@@ -1045,9 +1049,7 @@ fn run_one_file(
                         // вот здесь мертвы все его воркеры.
                         mark_child_dead(ci, workers, child_alive);
                         for (wi, w) in workers.iter().enumerate() {
-                            if w.ci == ci
-                                && workers_local_busy[wi].is_some_and(|(pos, _)| pos == job.pos)
-                            {
+                            if w.ci == ci && busy_matches_file(workers_local_busy[wi], job.pos) {
                                 workers_local_busy[wi] = None;
                                 if file_err.is_none() {
                                     file_err =
@@ -1248,6 +1250,16 @@ mod tests {
     static E2E_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn e2e_lock() -> std::sync::MutexGuard<'static, ()> {
         E2E_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// D-final: детерминированная проверка атрибуции позднего события
+    /// предыдущего файла. WorkerError/Stopped не должны помечать Failed
+    /// текущий файл; busy текущего файла — должны.
+    #[test]
+    fn late_worker_event_of_previous_file_is_ignored() {
+        assert!(!busy_matches_file(Some((0, 7)), 1));
+        assert!(!busy_matches_file(None, 1));
+        assert!(busy_matches_file(Some((1, 7)), 1));
     }
 
     fn make_jobs(d: &Path, out_root: &Path, n: usize, chunks: usize) -> Vec<HybridJob> {
