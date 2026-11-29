@@ -9,15 +9,18 @@
 **удалена** (коммит 198ac30): единственное устройство — CPU; CoreML EP —
 опциональный эксперимент через env.
 
-**Где.** `/Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac`; `master` = тег
-**v1.2** (`32aa5c9`), выпущен. Текущая работа — **PR №3**
-(`fix/ram-advisory-profiles`, этап 17 ниже): RAM ADVISORY HOTFIX, статус
-**READY к внешней приёмке**; PR не слит, тег/DMG/релиз не создавались.
+**Где.** `/Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac`; `master` = merge
+PR №3 (`2762b5f`), RAM ADVISORY HOTFIX слит. Текущая работа — **PR №4**
+(`release/v1.2.1-preparation`, этап 18 ниже): выпуск **v1.2.1**
+(версия/доки → smoke упаковки → merge → финальный DMG из master → приёмка
+→ тег/release). Разрешение владельца на merge и публикацию получено;
+итоговые факты — в комментарии PR №4 (после тега коммитов не делаем).
 Untracked-артефакты (в Git не добавлять): `.zcode/`, `logs/`,
 `out/parallel_bench/`, `out/repeat_*_log.txt`, `out/smoke_g68_*.wav`,
 `research/apple_acceleration/logs/`, `dist/`, `deps/ffmpeg-prebuilt|ffmpeg-build|AppIcon.*`.
 
-**Состояние (2026-11-29, RAM ADVISORY HOTFIX, PR №3 — READY).** Регрессия
+**Состояние (2026-11-29, v1.2.1 — релиз готовится).** PR №3 принят и слит
+(2762b5f); регрессия v1.2 исправлена в master. Регрессия
 v1.2: жёсткий RAM-допуск по эвристической оценке отказывал даже одному
 Pocket FP32 при обычной фоновой нагрузке (оценка 1140–2900 МиБ против
 2600), а профили урезались по той же оценке («числа не меняются»).
@@ -32,7 +35,10 @@ Completed, паритет с историческими SHA (`bb2991fa…`/`ec37
 исследование Fast FP32: 3P/4P измерены, устойчивого ≥10% нет →
 Productive=Optimal (P1W2C2T2) — теперь измеренный факт. Отчёт —
 `docs/RAM_ADVISORY_HOTFIX.md`. CLI smoke `49a8ad38…` (эталон).
-Предложение: выпуск v1.2.1 после приёмки (версия в заголовке пока v1.2).
+В PR №4 версия поднята до 1.2.1 (APP_VERSION и bundle), практический
+минимум macOS — 13.4 по minos ORT; компактные TSV приёмки сохранены в
+`docs/RAMH_ACCEPTANCE.tsv` (26 сценариев) и
+`docs/RAMH_FAST_FP32_MATCHED.tsv` (18 строк).
 
 **Историческое состояние (2026-11-28, G6.8-FIX, контрольная точка B).** `cargo fmt`
 чист; `cargo clippy --all-targets` — 0 предупреждений; `cargo test
@@ -362,7 +368,21 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     P1W4C4T2 +3.3% медиана при противоречивых блоках и TTFC ×2.2 →
     Productive=Optimal подтверждён измерением. GUI: реальное окно,
     предупреждение и клик по профилю (AX) проверены. Детали —
-    `docs/RAM_ADVISORY_HOTFIX.md`; PR не слит.
+    `docs/RAM_ADVISORY_HOTFIX.md`; PR слит в master (`2762b5f`).
+
+18. **Release v1.2.1 (2026-11-29, PR №4) — в работе.** ТЗ —
+    `docs/tasks/RELEASE_V1_2_1.md` в PR №4. База — master `2762b5f`
+    (merge PR №3). В ветке `release/v1.2.1-preparation`: APP_VERSION →
+    1.2.1, bundle `CFBundleShortVersionString`/`CFBundleVersion` → 1.2.1,
+    `LSMinimumSystemVersion` → 13.4 (minos ORT 1.23.2), README/INSTALL/
+    HANDOFF/доки; компактные TSV — `docs/RAMH_ACCEPTANCE.tsv` (26
+    сценариев) и `docs/RAMH_FAST_FP32_MATCHED.tsv` (18 строк). Далее:
+    fmt/clippy/tests debug+release, release build и CLI smoke, smoke
+    упаковки .app+DMG, обычный merge PR №4, финальный DMG из точного
+    master SHA, полная приёмка (RAM advisory и кнопки профилей),
+    annotated tag v1.2.1 и stable Latest release. Старый публичный
+    релиз v1.2 по распоряжению владельца удаляется ПОСЛЕ успешной
+    публикации v1.2.1 (тег v1.2 сохраняется). Итог — комментарий PR №4.
 
 ## Исследование CoreML/MLX (B1–B5) — завершено 2026-11-15
 
@@ -496,9 +516,9 @@ printf 'Съешь же ещё этих мягких французских бу
 
 Кандидаты (по убыванию готовности к обсуждению):
 
-- **v1.2.1**: после внешней приёмки PR №3 — bump версии (APP_VERSION,
-  bundle 1.2.1/1.2.1), сборка DMG и тег по релизному порядку; иначе —
-  решения по findings приёмки;
+- **v1.2.1**: выпуск выполняется в PR №4 (см. этап 18); после публикации —
+  обновить HANDOFF отдельным коммитом, если владелец разрешит push после
+  тега (сейчас итог фиксируется в комментарии PR №4);
 - настройка производительных автоматических профилей под конкретные
   поколения Apple Silicon (отдельный исследовательский этап — см.
   docs/PARALLEL_LIMITS.md §11);

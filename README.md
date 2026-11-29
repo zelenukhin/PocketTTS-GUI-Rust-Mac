@@ -58,8 +58,14 @@ HuggingFace в рантайме не используется — модели �
 приложение на **Applications** — внутри полностью автономный
 `PocketTTS-GUI-Rust.app`: обе модели (Fast/Slow, FP32+INT8), ONNX Runtime
 1.23.2 и статический FFmpeg 9.0.2, никаких внешних зависимостей на машине
-пользователя. Результаты пишутся в `~/Documents/PocketTTS-GUI-Rust/Output`,
+пользователя. Требуется macOS 13.4+ (практический минимум — minos ONNX
+Runtime 1.23.2). Результаты пишутся в `~/Documents/PocketTTS-GUI-Rust/Output`,
 настройки — в `~/Library/Application Support/PocketTTS-GUI-Rust/`.
+
+Текущий выпуск — **v1.2.1** (RAM advisory hotfix): оценка доступной памяти
+больше не блокирует запуск и не урезает профили, кнопки профилей применяют
+целевые P/W/C/T, а сохранённый урезанный конфиг v1.2 получает подсказку с
+восстановлением цели по клику. Подробности — `docs/RAM_ADVISORY_HOTFIX.md`.
 
 Приложение распространяется бесплатно, БЕЗ Developer ID и нотариализации
 (ad-hoc подпись): первый запуск — Control-click → «Открыть», инструкция —
@@ -77,7 +83,7 @@ ffmpeg в PATH для MP3/Opus. Подробно — `docs/MACOS.md`.
 
 ```bash
 cargo build --release   # GUI: target/release/PocketTTS-GUI-Rust
-cargo test              # 370 тестов: юнит + golden + IPC-E2E (без GPU)
+cargo test              # 381 тест: юнит + golden + IPC-E2E (без GPU)
 
 export ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib"
 printf 'Съешь же ещё этих мягких французских булок, да выпей чаю.' > /tmp/pockettts_smoke.txt

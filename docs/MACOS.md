@@ -6,6 +6,8 @@ Windows-сборка не затронута (все изменения за `#[
 
 ## Требования
 
+- macOS 13.4+ (Apple Silicon): практический минимум задаёт ONNX Runtime
+  1.23.2 (minos 13.4); проверено на macOS 13.7.8 Ventura
 - Rust 1.85+, Xcode Command Line Tools
 - onnxruntime **macOS arm64 ≥ 1.23** (ORT_API_VERSION = 23):
 

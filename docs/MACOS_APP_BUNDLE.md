@@ -27,7 +27,7 @@ Control-click → Open). ZIP — легаси-альтернатива
 ```
 PocketTTS-GUI-Rust.app/
   Contents/
-    Info.plist                # LSMinimumSystemVersion 13.0, идентификатор,
+    Info.plist                # LSMinimumSystemVersion 13.4, идентификатор,
                               # NSDocumentsFolderUsageDescription (TCC-запрос)
     PkgInfo                   # APPL????
     MacOS/
@@ -48,9 +48,11 @@ PocketTTS-GUI-Rust.app/
         onnxruntime/{LICENSE, ThirdPartyNotices.txt}   # MIT
 ```
 
-Идентификатор: `com.zelenukhin.pockettts-gui-rust`, версия 1.2.0
+Идентификатор: `com.zelenukhin.pockettts-gui-rust`, версия 1.2.1
 (`CFBundleShortVersionString` = `CFBundleVersion`; см.
-`tools/build-app-bundle.sh`).
+`tools/build-app-bundle.sh`). Практический минимум — **macOS 13.4**:
+главный бинарник имеет minos 11.0, но ONNX Runtime 1.23.2 собран с
+minos 13.4, поэтому `LSMinimumSystemVersion` согласован с 13.4.
 BundleInfo не дублирует модели: одно хранилище `Resources/models` на все
 варианты (Fast/Slow × FP32/INT8 делят каталоги; INT8-графы лежат рядом с
 FP32, как в репозитории).
@@ -80,7 +82,7 @@ FP32, как в репозитории).
 - Сборка полностью статическая: `otool -L` содержит ТОЛЬКО системные
   фреймворки/библиотеки macOS (Foundation, AudioToolbox, libSystem, …);
   зависимостей от Homebrew/MacPorts нет. `LC_BUILD_VERSION minos 12.0` —
-  совместимо с macOS 13 Ventura (требование ≤ 13 проверено скриптом).
+  совместимо с macOS 13.4+ (проверено скриптом).
 - Приложение использует ffmpeg только как энкодер PCM s16le из stdin;
   все пресеты GUI (MP3 -V0/-V2/-V4/192k/128k, Opus 96k/64k/32k)
   проверены реальным кодированием + декодированием результата
@@ -203,7 +205,11 @@ env -i HOME="$HOME" "$APP/Contents/MacOS/PocketTTS-GUI-Rust" --portable-selftest
   заданию): сертификат + `--options runtime` (hardened runtime) +
   `notarytool submit` + `stapler`; сама упаковка не меняется.
 
-## 7. Результаты приёмки (2026-11-15, macOS 13.7.8, MacBook Air M1)
+## 7. Результаты приёмки bundle v1.1 (2026-11-15, macOS 13.7.8, MacBook Air M1)
+
+Приёмка v1.2 и v1.2.1 выполнялась отдельно для каждого финального DMG;
+подробные факты — в комментариях PR №2 и PR №4 (в Git здесь не
+дублируются). Ниже — исторический прогон v1.1.
 
 Пройдено фактически (команды выполнялись):
 

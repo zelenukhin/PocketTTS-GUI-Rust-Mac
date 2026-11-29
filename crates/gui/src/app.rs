@@ -40,7 +40,7 @@ fn eos_tail_label(t: shtorm_engine::EosTail) -> String {
 /// окна в main.rs и шапка внутри окна здесь). Единый источник — правки
 /// версии только здесь; Info.plist сборки использует свою строку
 /// `VERSION` в tools/build-app-bundle.sh (поддерживать синхронно).
-pub const APP_VERSION: &str = "1.2";
+pub const APP_VERSION: &str = "1.2.1";
 
 /// Заголовок приложения с версией (единый формат для всех мест).
 pub fn app_display_title() -> String {

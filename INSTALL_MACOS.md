@@ -14,7 +14,7 @@
 The app is fully self-contained: Shtorm TTS models (Fast/Slow, FP32 +
 INT8), ONNX Runtime and FFmpeg are bundled inside — no internet
 connection, Homebrew, Python or Rust needed. Requirements: Mac with
-Apple Silicon (M1/M2/…), macOS 13 Ventura or newer. You may also run the
+Apple Silicon (M1/M2/…), macOS 13.4 or newer. You may also run the
 app directly from the DMG or from any folder — copying to Applications
 is recommended but not required.
 
