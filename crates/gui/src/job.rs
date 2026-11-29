@@ -34,29 +34,33 @@ use crate::settings::{GuiSettings, OutputFormatChoice, ParallelSettings};
 // G4: единый резолвер ресурсов; реэкспорт сохраняет существующий API/тесты.
 pub use crate::resources::{find_project_root, resolve_ort_dylib, resolve_ort_dylib_in};
 
-/// G6.8: аппаратная проверка RAM непосредственно перед запуском — жёсткое
-/// условие допуска конфигурации (ТЗ §5.4/§5.5). Снимает СВЕЖИЕ
-/// характеристики (доступная память подвижна), проверяет ЖЁСТКИЕ
-/// CPU-инварианты и RAM-допуск ровно для ЗАПРОШЕННОЙ конфигурации
-/// (`par`): исполняется именно она, молчаливой подмены нет (R4). Сообщение
-/// отказа называет требуемый и доступный объём; сохранённые настройки не
+/// G6.8: аппаратная проверка непосредственно перед запуском. Снимает
+/// СВЕЖИЕ характеристики и проверяет ЖЁСТКИЕ CPU-инварианты ровно для
+/// ЗАПРОШЕННОЙ конфигурации (`par`): исполняется именно она, молчаливой
+/// подмены нет (R4/R10). Некорректная конфигурация (P=0/W=0/C=0/overflow,
+/// P>N, …) отвергается явно — preflight и исполнение не расходятся, паники
+/// `clamp(1, 0)` и зависаний C=0 не возникает. Сохранённые настройки не
 /// подменяются.
 ///
-/// `fake_applies` — true только если фактический путь исполнения в fake-
+/// RAM — ПРЕДУПРЕЖДЕНИЕ, а не условие запуска (RAM ADVISORY HOTFIX, PR №3;
+/// до v1.2 оценка была жёстким допуском и при обычной фоновой нагрузке
+/// блокировала даже один Pocket). Оценка потребности с запасом и оценка
+/// доступной памяти — приблизительные ориентиры (`hwlimits::assess_ram`);
+/// при риске нехватки в журнал пишется явное предупреждение с обеими
+/// оценками, а задание запускается с выбранными параметрами. Реальные
+/// ошибки загрузки/выделения памяти обрабатываются штатно на этапе пула.
+///
+/// `fake_active` — true только если фактический путь исполнения в fake-
 /// режиме (`SHTORM_G62_FAKE=1` реализован лишь для мультипроцессного
-/// чанк-конвейера). Для P=1 fake не существует — реальные ONNX-модели
-/// грузятся, и RAM-допуск обязан действовать (R25).
-fn hardware_ram_preflight(
+/// чанк-конвейера). Fake не отменяет проверку валидности (CPU); RAM-часть
+/// пропускается — модели не грузятся, оценивать нечего.
+fn hardware_preflight(
     s: &GuiSettings,
     par: &ParallelSettings,
     fake_active: bool,
     emit: &dyn Fn(JobEvent),
 ) -> Option<String> {
-    if fake_active {
-        return None;
-    }
     let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
-    let precision = s.model.precision();
     // R4/R10: некорректная конфигурация (P=0/W=0/C=0/overflow, P>N, …)
     // отвергается явно — preflight и исполнение не расходятся, паники
     // `clamp(1, 0)` и зависаний C=0 не возникает.
@@ -75,21 +79,24 @@ fn hardware_ram_preflight(
             caps.max_workers_per_process(par.processes.max(1)),
         ));
     }
-    let ram = crate::hwlimits::ram_admission(par, &caps, precision);
+    if fake_active {
+        return None;
+    }
+    let ram = crate::hwlimits::assess_ram(par, &caps, s.model.precision());
     emit(JobEvent::Log(format!(
-        "аппаратная проверка: {} лог. ядер | P={} W={} C={} T={} | RAM {}",
+        "аппаратная проверка: {} лог. ядер | P={} W={} C={} T={} | {} | давление памяти: {}",
         caps.logical_cpus,
         par.processes,
         par.workers_per_process,
         par.max_concurrent_chunks,
         par.ort_threads,
-        ram.short_line()
+        ram.short_line(),
+        ram.pressure.label()
     )));
-    if ram.fits {
-        None
-    } else {
-        Some(ram.refusal_message(par, precision))
+    if let Some(advisory) = ram.advisory() {
+        emit(JobEvent::Log(advisory.message));
     }
+    None
 }
 
 /// Полный вход задания: снимок настроек (уже clamped), текст и итоговый путь.
@@ -674,19 +681,22 @@ pub fn execute_job(cfg: &JobConfig, cancel: &AtomicBool, emit: &dyn Fn(JobEvent)
     // (тот же механизм, что в каталоге; sink создаёт диспетчер конвейера)
     let par_cfg = s.parallel_config();
     // Диагностический откат G6.6 (env-переключатель, вне production) —
-    // определяется один раз: RAM-префлайт G6.8 к нему не применяется.
+    // определяется один раз; аппаратная проверка к нему не применялась и не
+    // применяется (как и прежде). Оценка RAM теперь нигде не может запретить
+    // запуск — предупреждение, не запрет (RAM ADVISORY HOTFIX).
     let legacy_pool = std::env::var("SHTORM_GUI_G66_FILE_POOL").as_deref() == Ok("1");
-    // G6.8: повторная проверка RAM перед стартом (доступная память могла
-    // измениться после сохранения настроек) — заведомо неподходящая
-    // конфигурация не запускается, диагностика объясняет отказ. Уже
-    // отменённое задание ничего не загружает — проверка пропускается
-    // (отмена остаётся отменой, без «отказа по памяти»).
+    // G6.8: аппаратная проверка перед стартом — жёсткие CPU-инварианты
+    // запрошенной конфигурации (исполняется ровно она) и, при риске
+    // нехватки RAM, предупреждение в журнале (RAM ADVISORY HOTFIX: запуск
+    // не запрещается и настройки не подменяются). Уже отменённое задание
+    // ничего не загружает — проверка пропускается (отмена остаётся
+    // отменой).
     if !legacy_pool && !cancel.load(Ordering::SeqCst) {
-        // R25: fake-обход RAM-допуска — только там, где fake реально
-        // исполняется (P>1 чанк-конвейер); P=1 грузит настоящие модели.
+        // Fake реально исполняется только в P>1 чанк-конвейере; P=1 грузит
+        // настоящие модели. Fake не отменяет проверку CPU.
         let fake_active =
             par_cfg.processes > 1 && std::env::var("SHTORM_G62_FAKE").as_deref() == Ok("1");
-        if let Some(msg) = hardware_ram_preflight(s, &par_cfg, fake_active, emit) {
+        if let Some(msg) = hardware_preflight(s, &par_cfg, fake_active, emit) {
             return attach_warning(fail(msg), &char_warning);
         }
     }
@@ -1135,22 +1145,25 @@ pub fn execute_batch(
         cfg.ort_threads
     )));
     let topo = decide_topology(settings, &cfg, actionable, pool_enabled, emit);
-    // G6.8: RAM-допуск для топологий, создающих пул/дочерние процессы —
-    // ДО спавна воркеров (последовательный путь и диагностический
-    // файловый пул G6.6 проверяются своим ходом внутри execute_job /
-    // остаются вне production-маршрута). Уже отменённый пакет ничего не
-    // загружает — проверка пропускается. Недостаток RAM — отказ с
-    // диагностикой, конфигурация не подменяется молча.
+    // G6.8: аппаратная проверка для топологий, создающих пул/дочерние
+    // процессы, — ДО спавна воркеров (последовательный путь и
+    // диагностический файловый пул G6.6 проверяются своим ходом внутри
+    // execute_job / остаются вне production-маршрута — как прежде). Жёстко
+    // отвергается только конфигурация вне CPU-инвариантов; RAM —
+    // предупреждение в журнале, запуск не запрещается и конфигурация не
+    // подменяется (RAM ADVISORY HOTFIX). Уже отменённый пакет ничего не
+    // загружает — проверка пропускается.
     if matches!(
         topo,
         BatchTopology::InProcessChunkPool { .. } | BatchTopology::MultiProcess { .. }
     ) && !cancel.load(Ordering::SeqCst)
     {
-        // R25: fake реально исполняется только в MultiProcess (fake-движок
-        // реализован в chunkpipe); для P=1 допуск обязателен.
+        // Fake реально исполняется только в MultiProcess (fake-движок
+        // реализован в chunkpipe); fake не отменяет проверку CPU, но RAM не
+        // оценивается — модели не грузятся.
         let fake_active = matches!(topo, BatchTopology::MultiProcess { .. })
             && std::env::var("SHTORM_G62_FAKE").as_deref() == Ok("1");
-        if let Some(msg) = hardware_ram_preflight(settings, &cfg, fake_active, emit.as_ref()) {
+        if let Some(msg) = hardware_preflight(settings, &cfg, fake_active, emit.as_ref()) {
             return JobResult::failed(format!("пакетный режим: {msg}"));
         }
     }
@@ -3494,21 +3507,26 @@ mod tests {
         );
     }
 
-    // ===== G6.8: RAM-допуск production-конвейера (ТЗ §5.5/§11.3) =====
+    // ===== G6.8: аппаратная проверка production-конвейера =====
+    // До RAM ADVISORY HOTFIX (PR №3) оценка RAM была ЖЁСТКИМ допуском: эти
+    // тесты проверяли отказ до загрузки моделей. Сейчас проверяется
+    // противоположное — валидная конфигурация не отвергается по оценке, в
+    // журнале предупреждение, настройки не подменяются; жёстким остаётся
+    // только отказ для конфигурации вне CPU-инвариантов.
 
-    /// Мультипроцессный пакет при недостаточной оценке RAM не запускается:
-    /// отказ с диагнозом (требуемое/доступное, рекомендация), конфигурация
-    /// в настройках не подменяется. Характеристики инжектируются
-    /// thread-local (`assume_ram`) — без process-global env (R9).
+    /// Мультипроцессный пакет при низкой оценке RAM запускается: предупреждение
+    /// в журнале, конфигурация в настройках не подменяется. Характеристики
+    /// инжектируются thread-local (`assume_ram`) — без process-global env (R9).
     #[test]
-    fn batch_multiprocess_refused_on_insufficient_ram() {
+    fn batch_multiprocess_warns_but_runs_on_low_ram_estimate() {
         let _ram = assume_ram(2 * 1024);
-        let d = tmpdir("g68_ram_refuse_batch");
+        let d = tmpdir("g68_ram_warn_batch");
         let src = d.join("src");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), "Текст.").unwrap();
         std::fs::write(src.join("b.txt"), "Текст.").unwrap();
         let mut s = GuiSettings {
+            model: ModelChoice::Fast,
             out_dir: d.join("out").display().to_string(),
             onnx_base: d.join("no-models").display().to_string(),
             ..Default::default()
@@ -3521,128 +3539,340 @@ mod tests {
             ort_threads: 2,
         });
         let (res, events) = collect_events(&s, &src, &Arc::new(AtomicBool::new(false)));
-        assert_eq!(res.status, JobStatus::Failed, "{}", res.summary);
+        let logs = ramh_logs(&events);
         assert!(
-            res.summary.contains("Недостаточно оперативной памяти"),
-            "{}",
+            !res.summary.contains("Недостаточно оперативной памяти")
+                && !logs
+                    .iter()
+                    .any(|l| l.contains("Недостаточно оперативной памяти")),
+            "жёсткого отказа по оценке больше нет: {} | {logs:?}",
             res.summary
         );
         assert!(
-            res.summary.contains("4 загружаемых Pocket"),
-            "{}",
-            res.summary
+            logs.iter().any(|l| l.contains("возможна нехватка памяти")),
+            "предупреждение в журнале: {logs:?}"
         );
         assert!(
-            res.summary.contains("Настройки сохранены без изменений"),
-            "пользователю обещано сохранение настроек: {}",
-            res.summary
-        );
-        // префлайтов воркеров не было: отказ ДО спавна процессов
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, JobEvent::BatchWorkersReady { .. })),
-            "воркеры не запускались: {events:?}"
+            logs.iter().any(|l| l.contains("P=2 W=2 C=4 T=2")),
+            "протоколируется ровно запрошенная конфигурация: {logs:?}"
         );
         // настройки пользователя не изменились (переданы по ссылке)
         assert_eq!(s.parallel_cpu.processes, 2);
         assert_eq!(s.parallel_cpu.workers_per_process, 2);
         assert_eq!(s.parallel_cpu.max_concurrent_chunks, 4);
+        assert_ne!(
+            res.status,
+            JobStatus::Completed,
+            "модель отсутствует — не Completed"
+        );
     }
 
-    /// Одиночный файл с конфигурацией, не влезающей в оценку RAM: отказ до
-    /// создания пула, итоговый файл не появляется. Механизм тот же, что у
-    /// пакета (единая модель hwlimits).
+    /// Любая валидная конфигурация проходит аппаратную проверку: оценка RAM
+    /// не подменяет конфигурацию и не запрещает синтез. 3 ГиБ и 2 ГиБ.
     #[test]
-    fn single_file_refused_on_insufficient_ram() {
-        let _ram = assume_ram(2 * 1024);
-        let d = tmpdir("g68_ram_refuse_single");
-        let mut s = GuiSettings {
-            text_file: d.join("a.txt").display().to_string(),
-            out_dir: d.join("out").display().to_string(),
-            onnx_base: d.join("no-models").display().to_string(),
+    fn batch_valid_config_passes_hardware_preflight() {
+        for avail in [3 * 1024u64, 2 * 1024] {
+            let _ram = assume_ram(avail);
+            let d = tmpdir(&format!("g68_ram_pass_batch_{avail}"));
+            let src = d.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("a.txt"), "Текст.").unwrap();
+            std::fs::write(src.join("b.txt"), "Текст.").unwrap();
+            let mut s = GuiSettings {
+                model: ModelChoice::Fast,
+                out_dir: d.join("out").display().to_string(),
+                onnx_base: d.join("no-models").display().to_string(), // пул упадёт на модели
+                ..Default::default()
+            };
+            let cfg = crate::settings::ParallelSettings {
+                profile: crate::settings::ParallelProfile::Custom,
+                processes: 1,
+                workers_per_process: 1,
+                max_concurrent_chunks: 1,
+                ort_threads: 2,
+            };
+            s.set_parallel_config(cfg);
+            let (res, events) = collect_events(&s, &src, &Arc::new(AtomicBool::new(false)));
+            // отказа по ПАМЯТИ нет: дальше начался реальный запуск
+            // (модель фиктивная — отказ будет по модели, и это честно)
+            assert_eq!(res.status, JobStatus::Failed, "{}", res.summary);
+            assert!(
+                !res.summary.contains("Недостаточно оперативной памяти"),
+                "доступно {avail}: малая конфигурация не отказана по RAM: {}",
+                res.summary
+            );
+            assert_eq!(s.parallel_cpu, cfg, "конфигурация не подменена");
+            let logs = ramh_logs(&events);
+            assert!(
+                logs.iter().any(|l| l.contains("P=1 W=1 C=1 T=2")),
+                "доступно {avail}: протоколируется запрошенная конфигурация: {logs:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, JobEvent::BatchWorkersReady { .. })),
+                "модель фиктивная — воркеры не поднялись: {events:?}"
+            );
+        }
+    }
+
+    // ===== RAM ADVISORY HOTFIX (PR №3): RAM — предупреждение, не запрет =====
+    //
+    // Synthetic caps 8CPU/16GiB; оценка доступной ниже потребности даже одного
+    // Pocket FP32 с резервом (2381 МиБ < 2600) — воспроизведение жалобы v1.2.
+    // Валидная конфигурация НЕ отвергается по оценке; в журнале — явное
+    // предупреждение; фактическая конфигурация не подменяется.
+
+    fn ramh_tuple(s: &crate::settings::ParallelSettings) -> (u32, u32, u32, u32) {
+        (
+            s.processes,
+            s.workers_per_process,
+            s.max_concurrent_chunks,
+            s.ort_threads,
+        )
+    }
+
+    fn ramh_logs(events: &[JobEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| {
+                if let JobEvent::Log(l) = e {
+                    Some(l.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Валидные P1W1C1T2 и P2W1C2T2 не отвергаются RAM ни при какой оценке
+    /// (2381/2867/0 МиБ и неизвестная): preflight возвращает «нет отказа»,
+    /// протоколирует запрошенную конфигурацию ровно один раз (без «RAM RAM»)
+    /// и выдаёт предупреждение. Fake-путь не отменяет проверку CPU.
+    #[test]
+    fn ramh_preflight_never_refuses_valid_config_on_ram_estimate() {
+        let s = GuiSettings {
+            model: ModelChoice::Fast, // FP32: 1 Pocket = 2600 МиБ с резервом
             ..Default::default()
         };
-        // resolve_model_dir идёт до префлайта: графы обязаны существовать
-        // (содержимое фиктивное — отказ по RAM случается раньше загрузки).
-        // Каталог результата предсоздан, как в соседних тестах (создание
-        // нового каталога под /var — отдельный исторический вопрос
-        // create_dir_all_no_reparse, не относится к этому тесту).
-        fake_model(&d.join("no-models"), "ru-v2-slow");
-        std::fs::write(d.join("a.txt"), "Текст.").unwrap();
-        std::fs::create_dir_all(d.join("out")).unwrap();
-        s.set_parallel_config(crate::settings::ParallelSettings {
+        let configs = [(1u32, 1u32, 1u32, 2u32), (1, 2, 2, 2), (2, 1, 2, 2)];
+        let unknown = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), None);
+        for avail in [Some(2381u64), Some(2867), Some(0), None] {
+            let _caps = crate::hwlimits::inject_caps(match avail {
+                Some(mb) => {
+                    crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(mb))
+                }
+                None => unknown.clone(),
+            });
+            for (p, w, c, t) in configs {
+                let par = crate::settings::ParallelSettings {
+                    profile: crate::settings::ParallelProfile::Custom,
+                    processes: p,
+                    workers_per_process: w,
+                    max_concurrent_chunks: c,
+                    ort_threads: t,
+                };
+                let logs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let refused = hardware_preflight(&s, &par, false, &|ev| {
+                    if let JobEvent::Log(l) = ev {
+                        logs.lock().unwrap().push(l)
+                    }
+                });
+                let logs = logs.lock().unwrap().clone();
+                assert!(
+                    refused.is_none(),
+                    "available={avail:?} P={p} W={w} C={c} T={t}: отказ по оценке RAM: {refused:?}"
+                );
+                assert_eq!(
+                    logs.iter()
+                        .filter(|l| l.contains("аппаратная проверка"))
+                        .count(),
+                    1,
+                    "available={avail:?}: ровно одна строка аппаратной проверки: {logs:?}"
+                );
+                assert_eq!(ramh_tuple(&par), (p, w, c, t), "конфигурация не подменена");
+                // 1 Pocket FP32 с запасом = 2600 МиБ, 2 Pocket = 3700 МиБ
+                let required = if p * w == 1 { 2600u64 } else { 3700 };
+                let warned = logs.iter().any(|l| l.contains("возможна нехватка памяти"));
+                assert_eq!(
+                    warned,
+                    avail.is_none_or(|a| a < required),
+                    "available={avail:?} P={p} W={w}: предупреждение ровно при оценке \
+                     ниже потребности или неизвестной оценке: {logs:?}"
+                );
+                if warned {
+                    assert!(
+                        logs.iter()
+                            .any(|l| l.contains("синтез будет запущен с выбранными параметрами")),
+                        "available={avail:?}: заявлено, что запуск не запрещён: {logs:?}"
+                    );
+                }
+                for banned in [
+                    "RAM RAM",
+                    "Недостаточно оперативной памяти",
+                    "не помещается",
+                ] {
+                    assert!(
+                        !logs.iter().any(|l| l.contains(banned)),
+                        "available={avail:?}: «{banned}» не должно быть в журнале: {logs:?}"
+                    );
+                }
+                if avail.is_none() {
+                    assert!(
+                        logs.iter().any(|l| l.contains("неизвестн")),
+                        "неизвестный замер назван честно: {logs:?}"
+                    );
+                }
+            }
+        }
+        // Некорректная конфигурация отвергается и при фактическом fake:
+        // fake не отменяет проверку валидности (CPU), снимает только RAM-часть.
+        let bad = crate::settings::ParallelSettings {
             profile: crate::settings::ParallelProfile::Custom,
-            processes: 1,
-            workers_per_process: 4,
+            processes: 18,
+            workers_per_process: 8,
+            max_concurrent_chunks: 144,
+            ort_threads: 1,
+        };
+        let refusal =
+            hardware_preflight(&s, &bad, true, &|_| {}).expect("CPU-отказ обязателен при fake");
+        assert!(refusal.contains("вне допустимых пределов"), "{refusal}");
+        // Корректная конфигурация при fake проходит без RAM-шума (моделей нет).
+        let ok = crate::settings::ParallelSettings {
+            profile: crate::settings::ParallelProfile::Custom,
+            processes: 2,
+            workers_per_process: 2,
             max_concurrent_chunks: 4,
             ort_threads: 2,
-        });
-        let cfg = JobConfig {
-            settings: s,
-            text: "Текст.".into(),
-            out_path: d.join("out").join("book.wav"),
         };
-        let res = execute_job(&cfg, &AtomicBool::new(false), &|_| {});
-        assert_eq!(res.status, JobStatus::Failed, "{}", res.summary);
+        let logs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        assert!(hardware_preflight(&s, &ok, true, &|ev| {
+            if let JobEvent::Log(l) = ev {
+                logs.lock().unwrap().push(l)
+            }
+        })
+        .is_none());
         assert!(
-            res.summary.contains("Недостаточно оперативной памяти"),
-            "{}",
-            res.summary
+            !logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("нехватка памяти")),
+            "fake: без RAM-предупреждения"
         );
-        // 2 ГиБ доступно: 4×1100+1500 > 2048 — отказ; один Pocket
-        // (1×1100+1500=2600) тоже не прошёл бы, INT8 4×700+1500=4300 — нет
-        assert!(!cfg.out_path.exists(), "итог не создан");
-        assert!(cfg
-            .out_path
-            .parent()
-            .expect("каталог")
-            .join("book.wav")
-            .parent()
-            .is_some());
-        // .partial тоже нет — пул не создавался
-        let partials: Vec<_> = std::fs::read_dir(cfg.out_path.parent().unwrap())
-            .map(|it| {
-                it.filter_map(|e| e.ok())
-                    .filter(|e| e.file_name().to_string_lossy().contains(".partial."))
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(partials.is_empty(), "черновиков нет: {partials:?}");
     }
 
-    /// Меньшая конфигурация проходит RAM-префлайт там, где большая
-    /// отказана: допуск не подменяет конфигурацию и не запрещает синтез
-    /// вообще. 3 ГиБ: 1 Pocket FP32 (2600) проходит, 4 (5900) — нет.
+    /// Одиночный файл (production execute_job) при низкой оценке RAM не
+    /// отказывает валидной конфигурации ДО загрузки: задание доходит до пула
+    /// (модель фиктивная — отказ будет по модели, а не по RAM), предупреждение
+    /// попадает в журнал, настройки не подменяются, итог не появляется.
     #[test]
-    fn batch_small_config_passes_ram_preflight() {
-        let _ram = assume_ram(3 * 1024);
-        let d = tmpdir("g68_ram_pass_batch");
-        let src = d.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("a.txt"), "Текст.").unwrap();
-        std::fs::write(src.join("b.txt"), "Текст.").unwrap();
-        let mut s = GuiSettings {
-            out_dir: d.join("out").display().to_string(),
-            onnx_base: d.join("no-models").display().to_string(), // пул упадёт на модели
-            ..Default::default()
-        };
-        s.set_parallel_config(crate::settings::ParallelSettings {
-            profile: crate::settings::ParallelProfile::Custom,
-            processes: 1,
-            workers_per_process: 1,
-            max_concurrent_chunks: 1,
-            ort_threads: 2,
-        });
-        let (res, _events) = collect_events(&s, &src, &Arc::new(AtomicBool::new(false)));
-        // отказ по ПАМЯТИ не произошёл: дальше начался реальный запуск
-        // (модель фиктивная — отказ будет по модели, и это честно)
-        assert_eq!(res.status, JobStatus::Failed, "{}", res.summary);
-        assert!(
-            !res.summary.contains("Недостаточно оперативной памяти"),
-            "малая конфигурация не отказана по RAM: {}",
-            res.summary
-        );
+    fn ramh_single_file_not_refused_on_low_ram_estimate() {
+        for avail in [2381u64, 2867, 0] {
+            let _ram = assume_ram(avail);
+            let d = tmpdir(&format!("ramh_single_a{avail}"));
+            let mut s = GuiSettings {
+                model: ModelChoice::Fast,
+                text_file: d.join("a.txt").display().to_string(),
+                out_dir: d.join("out").display().to_string(),
+                onnx_base: d.join("no-models").display().to_string(),
+                ..Default::default()
+            };
+            fake_model(&d.join("no-models"), "ru-v2-fast");
+            std::fs::write(d.join("a.txt"), "Текст.").unwrap();
+            std::fs::create_dir_all(d.join("out")).unwrap();
+            let cfg = crate::settings::ParallelSettings {
+                profile: crate::settings::ParallelProfile::Custom,
+                processes: 1,
+                workers_per_process: 1,
+                max_concurrent_chunks: 1,
+                ort_threads: 2,
+            };
+            s.set_parallel_config(cfg);
+            let jc = JobConfig {
+                settings: s,
+                text: "Текст.".into(),
+                out_path: d.join("out").join("book.wav"),
+            };
+            let logs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let res = execute_job(&jc, &AtomicBool::new(false), &|ev| {
+                if let JobEvent::Log(l) = ev {
+                    logs.lock().unwrap().push(l)
+                }
+            });
+            let logs = logs.lock().unwrap().clone();
+            assert!(
+                !res.summary.contains("Недостаточно оперативной памяти")
+                    && !logs
+                        .iter()
+                        .any(|l| l.contains("Недостаточно оперативной памяти")),
+                "available={avail}: отказ по оценке RAM: {} | {logs:?}",
+                res.summary
+            );
+            assert_eq!(ramh_tuple(&jc.settings.parallel_cpu), (1, 1, 1, 2));
+            // 1 Pocket FP32 с запасом = 2600 МиБ: предупреждение при 2381/0,
+            // при 2867 оценка вписывается — предупреждения нет
+            assert_eq!(
+                logs.iter().any(|l| l.contains("возможна нехватка памяти")),
+                avail < 2600,
+                "available={avail}: предупреждение ровно при оценке ниже потребности: {logs:?}"
+            );
+            assert!(!jc.out_path.exists(), "модель фиктивная — итог не создан");
+        }
+    }
+
+    /// Пакет (production execute_batch): P=1 (однопроцессный пул) и P=2
+    /// (мультипроцесс) при низкой оценке RAM запускаются — отказ возникает
+    /// только по реальной причине (отсутствующая модель), не по оценке.
+    #[test]
+    fn ramh_batch_not_refused_on_low_ram_estimate() {
+        for avail in [2381u64, 2867, 0] {
+            for (p, w, c, t) in [(1u32, 1u32, 1u32, 2u32), (2, 1, 2, 2)] {
+                let _ram = assume_ram(avail);
+                let d = tmpdir(&format!("ramh_batch_a{avail}_p{p}"));
+                let src = d.join("src");
+                std::fs::create_dir_all(&src).unwrap();
+                std::fs::write(src.join("a.txt"), "Текст.").unwrap();
+                let mut s = GuiSettings {
+                    model: ModelChoice::Fast,
+                    out_dir: d.join("out").display().to_string(),
+                    onnx_base: d.join("no-models").display().to_string(),
+                    ..Default::default()
+                };
+                let cfg = crate::settings::ParallelSettings {
+                    profile: crate::settings::ParallelProfile::Custom,
+                    processes: p,
+                    workers_per_process: w,
+                    max_concurrent_chunks: c,
+                    ort_threads: t,
+                };
+                s.set_parallel_config(cfg);
+                let (res, events) = collect_events(&s, &src, &Arc::new(AtomicBool::new(false)));
+                let logs = ramh_logs(&events);
+                assert!(
+                    !res.summary.contains("Недостаточно оперативной памяти")
+                        && !logs
+                            .iter()
+                            .any(|l| l.contains("Недостаточно оперативной памяти")),
+                    "available={avail} P={p}: отказ по оценке RAM: {} | {logs:?}",
+                    res.summary
+                );
+                // P1W1 = 2600 МиБ с запасом, P2W1C2 (2 Pocket) = 3700 МиБ
+                let required = if p == 1 { 2600u64 } else { 3700 };
+                assert_eq!(
+                    logs.iter().any(|l| l.contains("возможна нехватка памяти")),
+                    avail < required,
+                    "available={avail} P={p}: предупреждение ровно при оценке ниже \
+                     потребности: {logs:?}"
+                );
+                assert_eq!(
+                    ramh_tuple(&s.parallel_cpu),
+                    (p, w, c, t),
+                    "настройки не подменены"
+                );
+                assert_ne!(res.status, JobStatus::Completed, "модель фиктивная");
+            }
+        }
     }
 
     /// G6.8-FIX R4/R10: некорректная конфигурация job-API отвергается
@@ -3695,11 +3925,10 @@ mod tests {
 
     /// G6.8-FIX R4: preflight проверяет и протоколирует РОВНО запрошенную
     /// конфигурацию (зажатой копии нет) и допускает её же к исполнению.
-    /// R25: fake-обход RAM-допуска — только при фактическом fake (P>1).
+    /// RAM: оценка вписывается — без предупреждения; не вписывается —
+    /// предупреждение, но не отказ. Fake: CPU проверяется, RAM не оценивается.
     #[test]
     fn preflight_uses_exact_config_and_fake_only_when_active() {
-        let _caps = assume_ram(8 * 1024); // 8192 МиБ: P2W2 FP32 (5900) влезает
-        let s = GuiSettings::default(); // Slow FP32
         let par = crate::settings::ParallelSettings {
             profile: crate::settings::ParallelProfile::Custom,
             processes: 2,
@@ -3707,39 +3936,81 @@ mod tests {
             max_concurrent_chunks: 4,
             ort_threads: 4,
         };
-        let logs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        assert!(
-            hardware_ram_preflight(&s, &par, false, &|ev| {
-                if let JobEvent::Log(l) = ev {
-                    logs.lock().unwrap().push(l)
-                }
-            })
-            .is_none(),
-            "допустимая конфигурация проходит"
-        );
-        let logs = logs.lock().unwrap();
-        assert!(
-            logs.iter().any(|l| l.contains("P=2 W=2 C=4 T=4")),
-            "в журнале именно запрошенная конфигурация: {logs:?}"
-        );
-        // Недопустимая по RAM, но fake не активен (P=1) — отказ
-        let par1 = crate::settings::ParallelSettings {
-            profile: crate::settings::ParallelProfile::Custom,
-            processes: 1,
-            workers_per_process: 4,
-            max_concurrent_chunks: 4,
-            ort_threads: 4,
-        };
-        let _small = assume_ram(2 * 1024);
-        assert!(
-            hardware_ram_preflight(&s, &par1, false, &|_| {}).is_some(),
-            "P=1: fake не реализован — RAM-допуск обязателен (R25)"
-        );
-        // Тот же вызов при фактическом fake (P>1 путь) — обход допуска
-        assert!(
-            hardware_ram_preflight(&s, &par1, true, &|_| {}).is_none(),
-            "fake-путь не грузит ONNX"
-        );
+        {
+            let _caps = assume_ram(8 * 1024); // 8192 МиБ: P2W2 FP32 (5900) вписывается
+            let s = GuiSettings::default(); // Slow FP32
+            let logs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            assert!(
+                hardware_preflight(&s, &par, false, &|ev| {
+                    if let JobEvent::Log(l) = ev {
+                        logs.lock().unwrap().push(l)
+                    }
+                })
+                .is_none(),
+                "валидная конфигурация проходит"
+            );
+            let logs = logs.lock().unwrap();
+            assert_eq!(
+                logs.len(),
+                1,
+                "вписывающаяся оценка — только строка проверки, без предупреждения: {logs:?}"
+            );
+            assert!(
+                logs[0].contains("P=2 W=2 C=4 T=4"),
+                "в журнале именно запрошенная конфигурация: {logs:?}"
+            );
+            assert!(!logs[0].contains("RAM RAM"), "{}", logs[0]);
+        }
+        // Оценка не вписывается (2 ГиБ) — НЕ отказ, а предупреждение.
+        {
+            let _small = assume_ram(2 * 1024);
+            let s = GuiSettings::default();
+            let logs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            assert!(
+                hardware_preflight(&s, &par, false, &|ev| {
+                    if let JobEvent::Log(l) = ev {
+                        logs.lock().unwrap().push(l)
+                    }
+                })
+                .is_none(),
+                "низкая оценка RAM не запрещает запуск"
+            );
+            let logs = logs.lock().unwrap();
+            assert!(
+                logs.iter().any(|l| l.contains("возможна нехватка памяти")),
+                "{logs:?}"
+            );
+            assert_eq!(ramh_tuple(&par), (2, 2, 4, 4), "конфигурация не подменена");
+        }
+        // Тот же вызов при фактическом fake (P>1 путь): CPU проверяется,
+        // RAM не оценивается (модели не грузятся).
+        {
+            let _small = assume_ram(2 * 1024);
+            let s = GuiSettings::default();
+            let logs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            assert!(
+                hardware_preflight(&s, &par, true, &|ev| {
+                    if let JobEvent::Log(l) = ev {
+                        logs.lock().unwrap().push(l)
+                    }
+                })
+                .is_none(),
+                "fake-путь не грузит ONNX — валидная конфигурация проходит"
+            );
+            assert!(
+                logs.lock().unwrap().is_empty(),
+                "fake: ни оценки RAM, ни предупреждения"
+            );
+            // …но CPU-инварианты при fake обязательны
+            let bad = crate::settings::ParallelSettings {
+                profile: crate::settings::ParallelProfile::Custom,
+                processes: 0,
+                workers_per_process: 1,
+                max_concurrent_chunks: 1,
+                ort_threads: 4,
+            };
+            assert!(hardware_preflight(&s, &bad, true, &|_| {}).is_some());
+        }
     }
 
     // ===== G6.7: real-батарея единого чанк-пула (модели + ORT DLL) =====
@@ -4035,11 +4306,14 @@ mod tests {
 
     // ============ G6.8 (ТЗ §11.6): реальная матрица P/W/C/T на M1 ============
     // Production-конвейер приложения (execute_batch → диспетчер чанков;
-    // НЕ независимые CLI-копии). Модель Fast FP32. Перед КАЖДОЙ
-    // конфигурацией — реальная проверка доступной RAM (`with_real_measurement`,
-    // thread-local инъекция): не влезающие конфигурации ПРОПУСКАЮТСЯ с
-    // зафиксированной причиной, а корректность отказа проверяется реальным
-    // вызовом конвейера.
+    // НЕ независимые CLI-копии). Модель Fast FP32; реальные измерения
+    // (`with_real_measurement`). До RAM ADVISORY HOTFIX (PR №3) не
+    // вписывающиеся по ОЦЕНКЕ RAM конфигурации отвергал сам конвейер; теперь
+    // оценка — только диагностика. Исследовательский пропуск (только этот
+    // harness, не production) идёт по РЕАЛЬНЫМ сигналам ресурсов
+    // (`g69_resource_gate`: давление ОС/swap) и явному потолку числа Pocket
+    // (SHTORM_G68_MAX_POCKETS, по умолчанию 4): «не грузить сразу 8 Pocket и
+    // не пытаться вызвать OOM».
     //
     //   ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
     //   SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
@@ -4111,6 +4385,10 @@ mod tests {
             };
             Some(word(2) as f64 / 1_048_576.0)
         };
+        let max_pockets: u32 = std::env::var("SHTORM_G68_MAX_POCKETS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
         let mut ran = Vec::new();
         let mut skipped = Vec::new();
         for (p, w, c, t) in matrix {
@@ -4128,8 +4406,13 @@ mod tests {
                 "[{tag}] конфигурация должна влезать в CPU-лимиты M1 (N={})",
                 caps.logical_cpus
             );
-            let adm = crate::hwlimits::ram_admission(&cfg, &caps, fp32);
-            eprintln!("[{tag}] N={} | {}", caps.logical_cpus, adm.short_line());
+            let asm = crate::hwlimits::assess_ram(&cfg, &caps, fp32);
+            eprintln!(
+                "[{tag}] N={} | давление {} | {}",
+                caps.logical_cpus,
+                caps.pressure.label(),
+                asm.short_line()
+            );
             let d = tmpdir(&tag);
             let src = d.join("src");
             let out = d.join("out");
@@ -4151,6 +4434,19 @@ mod tests {
             };
             s.set_parallel_config(cfg);
             s.clamped();
+            // Исследовательский стоп (только harness): реальные сигналы
+            // ресурсов и потолок числа Pocket; оценка RAM не исключает.
+            let pockets = if p == 1 { w.min(c) } else { p * w };
+            let gate = g69_resource_gate(&g69_snapshot()).or_else(|| {
+                (pockets > max_pockets).then(|| {
+                    format!("Pocket {pockets} > потолка {max_pockets} (SHTORM_G68_MAX_POCKETS)")
+                })
+            });
+            if let Some(why) = gate {
+                skipped.push(format!("P{p}W{w}C{c}T{t}: {why}"));
+                eprintln!("[{tag}] SKIP_PRESSURE (исследовательский стоп): {why}");
+                continue;
+            }
             let avail_before = caps.available_ram_mb.unwrap_or(0);
             let swap_before = swap_used_mb();
             let t0 = Instant::now();
@@ -4161,18 +4457,6 @@ mod tests {
                 .available_ram_mb
                 .unwrap_or(0);
             let swap_after = swap_used_mb();
-            if !adm.fits {
-                // RAM-допуск обязан отказать ДО загрузки Pocket, с числами
-                assert_eq!(res.status, JobStatus::Failed, "[{tag}] {}", res.summary);
-                assert!(
-                    res.summary.contains("Недостаточно оперативной памяти"),
-                    "[{tag}] диагностика отказа: {}",
-                    res.summary
-                );
-                skipped.push(format!("P{p}W{w}C{c}T{t}"));
-                eprintln!("[{tag}] ОТКАЗ (ожидаемо, RAM): {}", res.summary);
-                continue;
-            }
             assert_eq!(res.status, JobStatus::Completed, "[{tag}] {}", res.summary);
             let report = res.batch.as_ref().expect("отчёт");
             assert_eq!(report.completed(), 2, "[{tag}] {}", report.summary());
@@ -4215,7 +4499,7 @@ mod tests {
             ran.push(format!("P{p}W{w}C{c}T{t}"));
         }
         eprintln!(
-            "ИТОГ: выполнено [{}]; пропущено по RAM [{}]",
+            "ИТОГ: выполнено [{}]; пропущено исследовательским стопом [{}]",
             ran.join(", "),
             skipped.join(", ")
         );
@@ -4250,6 +4534,13 @@ mod tests {
         swap_free_mb: u64,
         free_mb: u64,
         available_mb: u64,
+        /// RAM ADVISORY HOTFIX: диагностика стенда из `vm_stat` (только в
+        /// расширенных снимках до/после прогона, не в каждом тике монитора):
+        /// file-backed страницы («cache»), anonymous и физически занятое
+        /// компрессором, МиБ.
+        file_cache_mb: u64,
+        anon_mb: u64,
+        compressor_mb: u64,
     }
 
     fn g69_sysctl(name: &str) -> String {
@@ -4282,7 +4573,71 @@ mod tests {
             swap_free_mb: field_mb("free ="),
             free_mb: caps.free_at_measurement_mb.unwrap_or(0),
             available_mb: caps.available_ram_mb.unwrap_or(0),
+            ..Default::default()
         }
+    }
+
+    /// Снимок с `vm_stat` (file-backed/anonymous/compressor) — для строк
+    /// «до/после» прогона; монитор продолжает брать дешёвый `g69_snapshot`.
+    #[cfg(target_os = "macos")]
+    fn g69_snapshot_extended() -> G69Snap {
+        let mut snap = g69_snapshot();
+        let text = std::process::Command::new("vm_stat")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let page = text
+            .lines()
+            .next()
+            .and_then(|l| {
+                l.split("page size of ")
+                    .nth(1)
+                    .and_then(|r| r.split(' ').next().and_then(|v| v.parse::<f64>().ok()))
+            })
+            .unwrap_or(16384.0);
+        let pages_mb = |label: &str| -> u64 {
+            text.lines()
+                .find(|l| l.starts_with(label))
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| v.trim().trim_end_matches('.').parse::<f64>().ok())
+                .map(|pages| (pages * page / 1_048_576.0) as u64)
+                .unwrap_or(0)
+        };
+        snap.file_cache_mb = pages_mb("File-backed pages");
+        snap.anon_mb = pages_mb("Anonymous pages");
+        snap.compressor_mb = pages_mb("Pages occupied by compressor");
+        snap
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn g69_snapshot_extended() -> G69Snap {
+        g69_snapshot()
+    }
+
+    /// RAM ADVISORY HOTFIX: исследовательский STOP/SKIP — только ЯВНЫЕ
+    /// сигналы реальных ресурсов, никогда эвристическая оценка доступной
+    /// RAM (именно она в G6.9/G6.10 отсекала рабочие топологии 3P/4P FP32
+    /// как SKIP_RAM). Только harness (тесты): в production никаких
+    /// skip/stop по памяти нет, во время прогона безопасную отмену СВОЕГО
+    /// задания делает `G69Monitor`.
+    /// Давление Warning НЕ является пропуском: на 16-ГиБ стенде при обычной
+    /// фоновой нагрузке система сообщает warning при любом 2-Pocket прогоне
+    /// (и между ними), а прогоны завершаются штатно без swap; уровень
+    /// фиксируется в TSV (pre/max_pressure). Пропуск — только:
+    /// - давление Critical/Unknown (система уже сигнализирует, или сигнал
+    ///   недоступен);
+    /// - занято ≥ 2 ГиБ swap.
+    fn g69_resource_gate(snap: &G69Snap) -> Option<String> {
+        if snap.pressure < 0 {
+            return Some("давление памяти неизвестно".to_string());
+        }
+        if snap.pressure >= 4 {
+            return Some(format!("давление памяти critical ({})", snap.pressure));
+        }
+        if snap.swap_used_mb >= 2048 {
+            return Some(format!("занято swap {} МиБ ≥ 2048", snap.swap_used_mb));
+        }
+        None
     }
 
     /// Идентификаторы дерева процессов (тест + его дочерние P>1).
@@ -4420,8 +4775,9 @@ mod tests {
     }
 
     /// Монитор: pressure/swap/available во время работы; безопасная отмена
-    /// СВОЕГО задания при critical pressure, available < 300 МиБ или росте
-    /// swap > 2 ГиБ. Чужие процессы не трогает.
+    /// СВОЕГО задания при critical pressure или росте swap > 2 ГиБ (только
+    /// реальные сигналы ресурсов; оценка доступной памяти — диагностика).
+    /// Чужие процессы не трогает.
     struct G69Monitor {
         stop: Arc<std::sync::atomic::AtomicBool>,
         live: Arc<std::sync::Mutex<G69Live>>,
@@ -4466,11 +4822,16 @@ mod tests {
                             g.thermal_warning = true;
                         }
                     }
+                    // RAM ADVISORY HOTFIX: остановка — только по РЕАЛЬНЫМ сигналам
+                    // (критическое давление ОС, рост swap > 2 ГиБ за прогон). Прежнее
+                    // правило «оценка доступной < 300 МиБ» опиралось на ту же
+                    // эвристику, которая при обычной фоновой нагрузке систематически
+                    // занижает доступную память (free ≈ 0, компрессор не кредитуется),
+                    // и могло ложно обрывать рабочий прогон. Оценка остаётся
+                    // диагностикой (min_available_mb в TSV).
                     let swap_growth = snap.swap_used_mb.saturating_sub(baseline.swap_used_mb);
                     let reason = if snap.pressure >= 4 {
                         Some("pressure critical".to_string())
-                    } else if snap.available_mb < 300 {
-                        Some(format!("available {} МиБ < 300", snap.available_mb))
                     } else if swap_growth > 2048 {
                         Some(format!("рост swap {swap_growth} МиБ > 2048"))
                     } else {
@@ -4695,14 +5056,20 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
         s.clamped();
         assert_eq!(s.parallel_cpu, cfg, "подготовка изменила P/W/C/T");
 
-        let pre = g69_snapshot();
+        // Расширенный снимок «до» (vm_stat: cache/anon/compressor) — для
+        // строки стенда; монитор продолжает брать дешёвый g69_snapshot.
+        let pre = g69_snapshot_extended();
         let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
-        let adm = crate::hwlimits::ram_admission(&cfg, &caps, ctx.precision);
+        let adm = crate::hwlimits::assess_ram(&cfg, &caps, ctx.precision);
         let free_str = adm
             .free_at_measurement_mb
             .map(|v| v.to_string())
             .unwrap_or_else(|| "n/a".into());
-        let skip_row = |why: &str| -> String {
+        let avail_str = adm
+            .available_mb
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "n/a".into());
+        let skip_row = |status: &str, why: &str| -> String {
             // 12 шапка + 19 нулевых метрик (wall..files_completed)
             let mut f: Vec<String> = vec![
                 run_id.clone(),
@@ -4716,10 +5083,10 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
                 t.to_string(),
                 rep.to_string(),
                 order.to_string(),
-                "SKIP_RAM".into(),
+                status.to_string(),
             ];
             f.extend(std::iter::repeat_n("0".to_string(), 19));
-            f.push(adm.available_mb.to_string());
+            f.push(avail_str.clone());
             f.push(free_str.clone());
             f.extend(std::iter::repeat_n(pre.pressure.to_string(), 3));
             f.extend(std::iter::repeat_n(pre.swap_used_mb.to_string(), 3));
@@ -4732,12 +5099,32 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
             f.push(adm.short_line());
             f.join("\t")
         };
-        if !adm.fits {
+        // RAM ADVISORY HOTFIX: исследовательский пропуск — только по РЕАЛЬНЫМ
+        // сигналам ресурсов (`g69_resource_gate`: критическое/неизвестное
+        // давление, занятый swap), не по эвристической оценке доступной RAM.
+        // Прежний SKIP_RAM по `!fits` исключал потенциально рабочие топологии.
+        eprintln!(
+            "[{group}] стенд до прогона: free {} МиБ | file-cache {} МиБ | anon {} МиБ | \
+             compressor {} МиБ | оценка доступной {} МиБ (требуется с запасом {} МиБ, \
+             fits_estimate={}) | pressure {} | swap used/free {}/{} МиБ",
+            pre.free_mb,
+            pre.file_cache_mb,
+            pre.anon_mb,
+            pre.compressor_mb,
+            avail_str,
+            adm.required_mb,
+            adm.fits_estimate,
+            pre.pressure,
+            pre.swap_used_mb,
+            pre.swap_free_mb,
+            group = ctx.group
+        );
+        if let Some(why) = g69_resource_gate(&pre) {
             eprintln!(
-                "[{group}] P={p} W={w} C={c} T={t} r{rep}: SKIP_RAM",
+                "[{group}] P={p} W={w} C={c} T={t} r{rep}: SKIP_PRESSURE ({why})",
                 group = ctx.group
             );
-            return skip_row("admission pre-check");
+            return skip_row("SKIP_PRESSURE", &why);
         }
 
         let startup = Arc::new(std::sync::Mutex::new(None::<f64>));
@@ -4775,7 +5162,7 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
         let res = execute_batch(&s, &src, &cancel, &emit);
         let wall = t0.elapsed().as_secs_f64();
         let (live, cpu_util) = monitor.stop(wall);
-        let post = g69_snapshot();
+        let post = g69_snapshot_extended();
         let startup_s = startup.lock().ok().and_then(|g| *g).unwrap_or(-1.0);
         let ttfc_s = first.lock().ok().and_then(|g| *g).unwrap_or(-1.0);
         let steady_s = if startup_s >= 0.0 {
@@ -4825,11 +5212,8 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
         };
         let latency = g69_chunk_latency_ms(&out.join("f0_log.txt"));
         let rtf = if audio_s > 0.0 { wall / audio_s } else { -1.0 };
-        let admission_late = res.summary.contains("Недостаточно оперативной памяти");
         let aborted = live.abort_reason.clone();
-        let status = if admission_late {
-            "SKIP_RAM".to_string()
-        } else if let Some(reason) = &aborted {
+        let status = if let Some(reason) = &aborted {
             if res.status == JobStatus::Completed {
                 format!("COMPLETED_AFTER_ABORT({reason})")
             } else {
@@ -4845,16 +5229,8 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
             res.status.label().to_string()
         };
         let (p95, median, max_lat) = latency.map(|(a, b, c, _)| (a, b, c)).unwrap_or((0, 0, 0));
-        let free_after = if admission_late {
-            "n/a".to_string()
-        } else {
-            free_str
-        };
-        let avail_for_row = if admission_late {
-            post.available_mb
-        } else {
-            adm.available_mb
-        };
+        let free_after = free_str;
+        let avail_for_row = avail_str;
         release_process_memory();
         eprintln!(
             "[{group}] P={p} W={w} C={c} T={t} r{rep}: {status} | wall {wall:.1} c | \
@@ -4930,7 +5306,10 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
     ///   детерминированно перемешивается);
     /// - `SHTORM_G69_CORPUS` (по умолчанию tests/g69/corpus_ru_long.txt);
     /// - `SHTORM_G69_TSV` (по умолчанию out/g69/results.tsv);
-    /// - `SHTORM_G69_GATE_ONLY=1` — только снимок/admission, без синтеза;
+    /// - `SHTORM_G69_OUT` — рабочий каталог harness (gate-TSV; по умолчанию
+    ///   out/g69; для новых серий задавать отдельный, чтобы не смешивать с
+    ///   историческими данными);
+    /// - `SHTORM_G69_GATE_ONLY=1` — только снимок стенда/оценка, без синтеза;
     /// - `SHTORM_G69_WARMUP=1` — отдельный прогрев P1W1C1T4;
     /// - `SHTORM_G69_FOOTPRINT=1` — сэмплировать физический footprint;
     /// - `SHTORM_G69_SHUFFLE_SEED` (по умолчанию 6909).
@@ -5049,7 +5428,8 @@ wav_rate\twav_channels\twav_bits\tcorpus_sha\tvoice_sha\tmodel_sha\tabort_reason
             .unwrap_or(1);
         let gate_only = std::env::var("SHTORM_G69_GATE_ONLY").as_deref() == Ok("1");
         let warmup = std::env::var("SHTORM_G69_WARMUP").as_deref() == Ok("1");
-        let out_root = root.join("out/g69");
+        let out_root =
+            root.join(std::env::var("SHTORM_G69_OUT").unwrap_or_else(|_| "out/g69".into()));
         std::fs::create_dir_all(&out_root).unwrap();
         let tsv = std::env::var("SHTORM_G69_TSV")
             .map(PathBuf::from)
@@ -5090,10 +5470,12 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
                 ort_threads: *t,
             };
             let valid = crate::hwlimits::is_within_cpu_limits(&cfg, &caps0);
-            let adm = crate::hwlimits::ram_admission(&cfg, &caps0, precision);
+            // Оценка (advisory) — только диагностика стенда; решает
+            // `g69_resource_gate` (реальные сигналы), не эта оценка.
+            let adm = crate::hwlimits::assess_ram(&cfg, &caps0, precision);
             eprintln!(
-                "[{group}] gate P={p} W={w} C={c} T={t}: valid={valid} fits={} | {}",
-                adm.fits,
+                "[{group}] gate P={p} W={w} C={c} T={t}: valid={valid} fits_estimate={} | {}",
+                adm.fits_estimate,
                 adm.short_line()
             );
             if only_cfg.is_none() {
@@ -5101,9 +5483,11 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
                     &gate_tsv,
                     &format!(
                         "{group}\tv4\t{p}\t{w}\t{c}\t{t}\t{valid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{corpus_sha}",
-                        adm.fits,
+                        adm.fits_estimate,
                     adm.required_mb,
-                    adm.available_mb,
+                    adm.available_mb
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "n/a".into()),
                     adm.free_at_measurement_mb
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "n/a".into()),
@@ -5171,6 +5555,617 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
         eprintln!("[{group}] TSV: {}", tsv.display());
     }
 
+    // ============ RAM ADVISORY HOTFIX (PR №3): реальная приёмка ============
+    //
+    // Production execute_job (одиночный файл) и execute_batch (пакет) на
+    // реальных моделях/ORT при ОБЫЧНОЙ фоновой нагрузке стенда: без
+    // SHTORM_GUI_RAM_ASSUME_MB (удалён) и без инъекции caps —
+    // with_real_measurement лишь включает в тестовой сборке настоящие
+    // detect()/detect_fresh(), т.е. тот же путь, что в production-бинарнике.
+    // Фиксируются оценки (advisory) и реальные показатели памяти
+    // до/во время/после каждого прогона.
+    //
+    //   ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
+    //   SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
+    //   cargo test -p pockettts-gui-rust --release --lib real_ramh_acceptance \
+    //     -- --ignored --nocapture --test-threads=1
+
+    /// Исторические эталоны parity (G6.9/G6.10, T=2, seed 42, max_tokens 40,
+    /// тот же текст g67_long_text(2)): синтез не должен был измениться.
+    const RAMH_SHA_FP32: &str = "bb2991fa98f5be467d58031d8567402d72b6551f34a77da34f74af0fe1b30a64";
+    const RAMH_SHA_INT8: &str = "ec371975fcf9fcbfb3dd8104e17870dec7edcdf99dfb93eec499448d9358636a";
+
+    /// Число файлов доменных сокетов IPC `pockettts-*` во временном каталоге
+    /// (всего / с PID этого процесса в имени) — контроль утечек listener-файлов.
+    fn ramh_ipc_socket_files() -> (usize, usize) {
+        use std::os::unix::fs::FileTypeExt;
+        let pid = std::process::id();
+        let mut total = 0usize;
+        let mut own = 0usize;
+        if let Ok(it) = std::fs::read_dir(std::env::temp_dir()) {
+            for e in it.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let is_socket = e.file_type().is_ok_and(|t| t.is_socket());
+                if is_socket && name.starts_with("pockettts-") {
+                    total += 1;
+                    if name.contains(&format!("-{pid}-")) {
+                        own += 1;
+                    }
+                }
+            }
+        }
+        (total, own)
+    }
+
+    /// Открытые файловые дескрипторы этого процесса (контроль утечки fd).
+    fn ramh_fd_count() -> usize {
+        std::fs::read_dir("/dev/fd")
+            .map(|it| it.count())
+            .unwrap_or(0)
+    }
+
+    /// Живые дочерние процессы теста (после P>1-прогона обязано быть 0 —
+    /// execute_batch/execute_job не возвращаются раньше reap).
+    fn ramh_live_children() -> usize {
+        // `ps` — сам дочерний процесс этого процесса в момент снимка; его
+        // исключаем (иначе базовая линия всегда «1 ребёнок»).
+        let me = std::process::id();
+        let out = std::process::Command::new("ps")
+            .args(["-Ao", "pid=,ppid=,comm="])
+            .output()
+            .expect("ps");
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                let (pid, ppid) = (
+                    it.next()?.parse::<u32>().ok()?,
+                    it.next()?.parse::<u32>().ok()?,
+                );
+                let comm = it.next().unwrap_or("");
+                (ppid == me && !comm.ends_with("ps")).then_some(pid)
+            })
+            .count()
+    }
+
+    struct RamhRun {
+        status: JobStatus,
+        sha: String,
+        bytes: usize,
+        replaced_existing: bool,
+        final_path: Option<PathBuf>,
+        partial_path: Option<PathBuf>,
+        row: Vec<String>,
+    }
+
+    /// Один production-прогон (single: execute_job, batch: execute_batch) с
+    /// зафиксированными оценкой/памятью до, во время и после.
+    #[allow(clippy::too_many_arguments)]
+    fn ramh_real_case(
+        onnx_base: &Path,
+        voice: &Path,
+        tag: &str,
+        mode: &str,
+        model: ModelChoice,
+        p: u32,
+        w: u32,
+        c: u32,
+        t: u32,
+        cancel_after_first: bool,
+        overwrite: Option<bool>,
+        reuse_dir: Option<&Path>,
+    ) -> RamhRun {
+        let precision = model.precision();
+        let d = reuse_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| tmpdir(&format!("ramh_{tag}")));
+        let src = d.join("src");
+        let out = d.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let text = g67_long_text(2);
+        std::fs::write(src.join("f0.txt"), &text).unwrap();
+        std::fs::write(d.join("book.txt"), &text).unwrap();
+        let mut s = GuiSettings {
+            model,
+            onnx_base: onnx_base.display().to_string(),
+            voice_wav: voice.display().to_string(),
+            text_file: d.join("book.txt").display().to_string(),
+            max_tokens: 40,
+            seed: 42,
+            threads: t,
+            out_dir: out.display().to_string(),
+            format: OutputFormatChoice::Wav,
+            chunk_log: true,
+            ..Default::default()
+        };
+        let cfg = crate::settings::ParallelSettings {
+            profile: crate::settings::ParallelProfile::Custom,
+            processes: p,
+            workers_per_process: w,
+            max_concurrent_chunks: c,
+            ort_threads: t,
+        };
+        s.set_parallel_config(cfg);
+        if let Some(ow) = overwrite {
+            s.overwrite_existing = ow;
+        }
+        s.clamped();
+        assert_eq!(s.parallel_cpu, cfg, "[{tag}] подготовка изменила P/W/C/T");
+
+        // Production-оценка (advisory) на момент старта — только диагностика.
+        let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
+        let asm = crate::hwlimits::assess_ram(&cfg, &caps, precision);
+        let pre = g69_snapshot_extended();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        // Отмена — как кнопка «Стоп» в GUI: внешний флаг (для чанк-конвейера
+        // его копирует watcher-поток). Момент: первый готовый чанк (P=1 шлёт
+        // Progress{done} напрямую) либо ~1.2 с после BatchWorkersReady — в
+        // мультипроцессном одиночном режиме события прогресса приходят через
+        // канал конвейера и по ним момент отмены не определить.
+        let ready_at: Arc<std::sync::Mutex<Option<Instant>>> = Arc::default();
+        let progress_seen = Arc::new(AtomicBool::new(false));
+        let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = {
+            let ready_at = Arc::clone(&ready_at);
+            let progress_seen = Arc::clone(&progress_seen);
+            Arc::new(move |ev: JobEvent| {
+                if !cancel_after_first {
+                    return;
+                }
+                match ev {
+                    JobEvent::BatchWorkersReady { workers } if workers > 0 => {
+                        ready_at.lock().unwrap().get_or_insert_with(Instant::now);
+                    }
+                    JobEvent::Progress { done, .. } | JobEvent::FileProgress { done, .. }
+                        if done >= 1 =>
+                    {
+                        progress_seen.store(true, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            })
+        };
+        // Watchdog: выставить внешний флаг отмены в выбранный момент.
+        let cancel_watch = Arc::clone(&cancel);
+        let (ready_w, progress_w) = (Arc::clone(&ready_at), Arc::clone(&progress_seen));
+        let watchdog = std::thread::spawn(move || {
+            if !cancel_after_first {
+                return;
+            }
+            loop {
+                if cancel_watch.load(Ordering::SeqCst) {
+                    return;
+                }
+                let by_progress = progress_w.load(Ordering::SeqCst);
+                let since_ready = ready_w
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(1200));
+                if by_progress || since_ready {
+                    cancel_watch.store(true, Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+        let monitor = G69Monitor::start(std::process::id(), Arc::clone(&cancel), true);
+        let logs: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let logs_c = Arc::clone(&logs);
+        let emit_log: Arc<dyn Fn(JobEvent) + Send + Sync> = {
+            let inner = Arc::clone(&emit);
+            Arc::new(move |ev: JobEvent| {
+                if let JobEvent::Log(l) = &ev {
+                    logs_c.lock().unwrap().push(l.clone());
+                }
+                inner(ev);
+            })
+        };
+        let res = if mode == "batch" {
+            execute_batch(&s, &src, &cancel, &emit_log)
+        } else {
+            execute_job(
+                &JobConfig {
+                    settings: s,
+                    text,
+                    out_path: out.join("book.wav"),
+                },
+                &cancel,
+                emit_log.as_ref(),
+            )
+        };
+        let wall = t0.elapsed().as_secs_f64();
+        let (live, _cpu) = monitor.stop(wall);
+        cancel.store(true, Ordering::SeqCst);
+        let _ = watchdog.join();
+        let post = g69_snapshot_extended();
+        let logs = logs.lock().unwrap().clone();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let children_after = ramh_live_children();
+
+        // single: итог в final_path; batch: файлы пакета в отчёте (f0.wav).
+        let wav = res
+            .final_path
+            .clone()
+            .or_else(|| (mode == "batch").then(|| out.join("f0.wav")))
+            .filter(|p| p.is_file());
+        let (bytes, sha, audio_s) = match wav {
+            Some(ref path) => {
+                let b = std::fs::read(path).unwrap();
+                let secs = g69_wav_data(&b).map(|(a, ..)| a).unwrap_or(0.0);
+                (b.len(), sha256_file(path), secs)
+            }
+            None => (0, "-".to_string(), 0.0),
+        };
+        // для потоков cancel/overwrite ниже — единый путь итога
+        let wav_path = wav;
+        let rtf = if audio_s > 0.0 { wall / audio_s } else { -1.0 };
+        let loaded = res
+            .batch
+            .as_ref()
+            .and_then(|r| r.pool_loads)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "n/a".into());
+        let opt = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "n/a".into());
+        eprintln!(
+            "[{tag}] {mode} {p}×{w}/C{c}/T{t} {:?}: {:?} | wall {wall:.1} с | RTF {rtf:.3} | \
+             {} байт SHA {} | Pocket {loaded} | advisory {:?} (потребность {} / доступной {} МиБ, \
+             free {} МиБ) | pressure {}→{} (max {}) | swap {}→{} МиБ | RSS max {} МиБ | \
+             footprint max {} МиБ | дети после {}",
+            precision,
+            res.status,
+            bytes,
+            &sha[..sha.len().min(12)],
+            asm.advisory_level(),
+            asm.required_mb,
+            opt(asm.available_mb),
+            opt(asm.free_at_measurement_mb),
+            pre.pressure,
+            post.pressure,
+            live.max_pressure,
+            pre.swap_used_mb,
+            post.swap_used_mb,
+            live.max_rss_mb,
+            live.max_footprint_mb,
+            children_after,
+        );
+        release_process_memory();
+        RamhRun {
+            status: res.status,
+            sha: sha.clone(),
+            bytes,
+            replaced_existing: res.replaced_existing,
+            final_path: wav_path,
+            partial_path: res.partial_path.clone(),
+            row: vec![
+                tag.to_string(),
+                mode.to_string(),
+                crate::hwlimits::ram_per_pocket_mb(precision).to_string(),
+                p.to_string(),
+                w.to_string(),
+                c.to_string(),
+                t.to_string(),
+                res.status.label().to_string(),
+                format!("{wall:.2}"),
+                format!("{audio_s:.2}"),
+                format!("{rtf:.4}"),
+                bytes.to_string(),
+                sha.clone(),
+                loaded,
+                asm.required_mb.to_string(),
+                opt(asm.available_mb),
+                asm.fits_estimate.to_string(),
+                format!("{:?}", asm.advisory_level()),
+                opt(asm.free_at_measurement_mb),
+                pre.pressure.to_string(),
+                pre.free_mb.to_string(),
+                pre.file_cache_mb.to_string(),
+                pre.anon_mb.to_string(),
+                pre.compressor_mb.to_string(),
+                pre.swap_used_mb.to_string(),
+                post.pressure.to_string(),
+                post.free_mb.to_string(),
+                post.file_cache_mb.to_string(),
+                post.anon_mb.to_string(),
+                post.compressor_mb.to_string(),
+                post.swap_used_mb.to_string(),
+                live.max_pressure.to_string(),
+                live.max_swap_used_mb.to_string(),
+                live.max_rss_mb.to_string(),
+                live.max_footprint_mb.to_string(),
+                children_after.to_string(),
+                live.thermal_warning.to_string(),
+                live.abort_reason.clone().unwrap_or_else(|| "-".into()),
+                logs.iter()
+                    .any(|l| l.contains("возможна нехватка памяти"))
+                    .to_string(),
+                logs.iter().any(|l| l.contains("RAM RAM")).to_string(),
+                res.summary.replace(['\t', '\n'], " "),
+            ],
+        }
+    }
+
+    /// Реальная приёмка RAM advisory: production single/batch, P1 и P2,
+    /// FP32 и INT8 при обычной фоновой нагрузке; паритет фиксированного
+    /// T/seed (включая исторические эталоны G6.9/G6.10), отмена/повтор/
+    /// перезапись, отсутствие живых дочерних процессов, утечек fd и сокетов.
+    #[test]
+    #[ignore = "реальная приёмка RAM advisory: модели + ORT; ~5–10 мин"]
+    fn real_ramh_acceptance() {
+        let _real = crate::hwlimits::with_real_measurement();
+        let root = find_project_root().expect("корень проекта (Cargo.toml + deps)");
+        let onnx_base = root.join("models");
+        let fast = onnx_base.join("ru-v2-fast");
+        if !fast.join("flow_lm_main.onnx").is_file()
+            || !fast.join("flow_lm_main_int8.onnx").is_file()
+        {
+            eprintln!("SKIP: нет моделей FP32/INT8 в {}", fast.display());
+            return;
+        }
+        let voice = std::env::var("SHTORM_TEST_VOICE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(real_voice_path()));
+        if !voice.is_file() {
+            eprintln!("SKIP: нет голоса {} (SHTORM_TEST_VOICE)", voice.display());
+            return;
+        }
+        let ort = root.join("deps/onnxruntime/lib/libonnxruntime.dylib");
+        if ort.is_file() && std::env::var_os("ORT_DYLIB_PATH").is_none() {
+            std::env::set_var("ORT_DYLIB_PATH", &ort);
+        }
+        let out_root = root.join(
+            std::env::var("SHTORM_RAMH_OUT").unwrap_or_else(|_| "out/ram_hotfix/real".into()),
+        );
+        std::fs::create_dir_all(&out_root).unwrap();
+        let header = "tag\tmode\tper_pocket_mb\tP\tW\tC\tT\tstatus\twall_s\taudio_s\trtf\tbytes\t\
+sha256\tloaded_pockets\test_required_mb\test_available_mb\tfits_estimate\tadvisory_level\t\
+est_free_at_measurement_mb\tpre_pressure\tpre_free_mb\tpre_file_cache_mb\tpre_anon_mb\t\
+pre_compressor_mb\tpre_swap_used_mb\tpost_pressure\tpost_free_mb\tpost_file_cache_mb\t\
+post_anon_mb\tpost_compressor_mb\tpost_swap_used_mb\tmax_pressure\tmax_swap_used_mb\t\
+max_rss_mb\tmax_footprint_mb\tchildren_after\tthermal_warning\tabort_reason\t\
+ram_warning_logged\tram_ram_dup_logged\tsummary";
+        let tsv = out_root.join("acceptance.tsv");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tsv)
+            .unwrap();
+        use std::io::Write;
+        let caps0 = crate::hwlimits::HardwareCapabilities::detect_fresh();
+        let stand = g69_snapshot_extended();
+        writeln!(file, "{header}").unwrap();
+        eprintln!(
+            "СТЕНД: N={} лог. ядер | RAM всего {} МиБ | pressure {} | free {} МиБ | \
+             file-cache {} МиБ | anon {} МиБ | compressor {} МиБ | swap used/free {}/{} МиБ | \
+             оценка доступной {} МиБ",
+            caps0.logical_cpus,
+            caps0.total_ram_mb.unwrap_or(0),
+            stand.pressure,
+            stand.free_mb,
+            stand.file_cache_mb,
+            stand.anon_mb,
+            stand.compressor_mb,
+            stand.swap_used_mb,
+            stand.swap_free_mb,
+            stand.available_mb,
+        );
+        let (sock_total0, sock_own0) = ramh_ipc_socket_files();
+        let fds0 = ramh_fd_count();
+        let mut parity: Vec<(&'static str, String, usize, String)> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        let only = std::env::var("SHTORM_RAMH_ONLY").ok();
+
+        // 1) Матрица: batch P1W1/P1W2/P2W1 + single P1W1/P2W1, FP32 и INT8.
+        for (model, label, historic) in [
+            (ModelChoice::Fast, "fp32", RAMH_SHA_FP32),
+            (ModelChoice::FastInt8, "int8", RAMH_SHA_INT8),
+        ] {
+            for (mode, p, w, c) in [
+                ("batch", 1u32, 1u32, 1u32),
+                ("batch", 1, 2, 2),
+                ("batch", 2, 1, 2),
+                ("single", 1, 1, 1),
+                ("single", 2, 1, 2),
+            ] {
+                let tag = format!("{label}_{mode}_p{p}w{w}c{c}t2");
+                if only.as_deref().is_some_and(|o| o != tag) {
+                    continue;
+                }
+                let r = ramh_real_case(
+                    &onnx_base, &voice, &tag, mode, model, p, w, c, 2, false, None, None,
+                );
+                writeln!(file, "{}", r.row.join("\t")).unwrap();
+                if r.status != JobStatus::Completed {
+                    failures.push(format!(
+                        "{tag}: {:?} — {}",
+                        r.status,
+                        r.row.last().cloned().unwrap_or_default()
+                    ));
+                    continue;
+                }
+                parity.push((label, r.sha.clone(), r.bytes, tag.clone()));
+                if r.sha != historic {
+                    failures.push(format!("{tag}: SHA {} ≠ историческому {historic}", r.sha));
+                }
+                if ramh_live_children() != 0 {
+                    failures.push(format!("{tag}: живые дочерние процессы после прогона"));
+                }
+            }
+        }
+
+        // 2) Паритет: все успешные прогоны одной точности (single/batch, P1 и
+        // P2) побайтово равны историческому эталону — проверено выше для
+        // каждого прогона; здесь — сводка.
+        for label in ["fp32", "int8"] {
+            let mut same = parity.iter().filter(|e| e.0 == label);
+            if let Some((_, first_sha, _, first_tag)) = same.next() {
+                let n = 1 + same.count();
+                eprintln!(
+                    "ПАРИТЕТ {label}: {n} прогонов (single/batch, P1 и P2) — один SHA {} \
+                     (первый {first_tag})",
+                    &first_sha[..first_sha.len().min(16)]
+                );
+            }
+        }
+
+        // 3) Отмена → повтор → пропуск → осознанная перезапись (single).
+        for (model, label) in [(ModelChoice::Fast, "fp32"), (ModelChoice::FastInt8, "int8")] {
+            for (p, w) in [(1u32, 1u32), (2, 1)] {
+                let c = (p * w).min(2);
+                let base = format!("{label}_single_p{p}w{w}c{c}t2");
+                if only.as_deref().is_some_and(|o| o != base) {
+                    continue;
+                }
+                let d = tmpdir(&format!("ramh_flow_{base}"));
+                let cancel = ramh_real_case(
+                    &onnx_base,
+                    &voice,
+                    &format!("{base}_cancel"),
+                    "single",
+                    model,
+                    p,
+                    w,
+                    c,
+                    2,
+                    true,
+                    None,
+                    Some(&d),
+                );
+                writeln!(file, "{}", cancel.row.join("\t")).unwrap();
+                let cancel_ok = cancel.status == JobStatus::Cancelled
+                    && cancel.final_path.is_none()
+                    && cancel.partial_path.as_ref().is_some_and(|p| p.is_file());
+                if !cancel_ok {
+                    failures.push(format!(
+                        "{base}: отмена — {:?}, final {:?}, partial {:?}",
+                        cancel.status, cancel.final_path, cancel.partial_path
+                    ));
+                }
+                let rerun = ramh_real_case(
+                    &onnx_base,
+                    &voice,
+                    &format!("{base}_rerun"),
+                    "single",
+                    model,
+                    p,
+                    w,
+                    c,
+                    2,
+                    false,
+                    None,
+                    Some(&d),
+                );
+                writeln!(file, "{}", rerun.row.join("\t")).unwrap();
+                let historic = if label == "fp32" {
+                    RAMH_SHA_FP32
+                } else {
+                    RAMH_SHA_INT8
+                };
+                if rerun.status != JobStatus::Completed || rerun.sha != historic {
+                    failures.push(format!(
+                        "{base}: повтор после отмены — {:?} SHA {}",
+                        rerun.status, rerun.sha
+                    ));
+                }
+                // файл существует, перезапись выключена → Skipped, файл не тронут
+                // (то же содержимое и то же время модификации)
+                let mtime_of = |path: &Option<PathBuf>| {
+                    path.as_ref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .and_then(|m| m.modified().ok())
+                };
+                let before = mtime_of(&rerun.final_path);
+                let skip = ramh_real_case(
+                    &onnx_base,
+                    &voice,
+                    &format!("{base}_skip"),
+                    "single",
+                    model,
+                    p,
+                    w,
+                    c,
+                    2,
+                    false,
+                    Some(false),
+                    Some(&d),
+                );
+                writeln!(file, "{}", skip.row.join("\t")).unwrap();
+                let after = mtime_of(&rerun.final_path);
+                let kept_sha = rerun
+                    .final_path
+                    .as_ref()
+                    .map(|p| sha256_file(p))
+                    .unwrap_or_default();
+                if skip.status != JobStatus::Skipped || before != after || kept_sha != historic {
+                    failures.push(format!(
+                        "{base}: ожидается Skipped без изменения файла — {:?} \
+                         (mtime изменён {}, SHA существующего {})",
+                        skip.status,
+                        before != after,
+                        kept_sha
+                    ));
+                }
+                // осознанная перезапись: заменён, содержимое то же
+                let over = ramh_real_case(
+                    &onnx_base,
+                    &voice,
+                    &format!("{base}_overwrite"),
+                    "single",
+                    model,
+                    p,
+                    w,
+                    c,
+                    2,
+                    false,
+                    Some(true),
+                    Some(&d),
+                );
+                writeln!(file, "{}", over.row.join("\t")).unwrap();
+                if over.status != JobStatus::Completed
+                    || !over.replaced_existing
+                    || over.sha != historic
+                {
+                    failures.push(format!(
+                        "{base}: перезапись — {:?}, replaced_existing {}, SHA {}",
+                        over.status, over.replaced_existing, over.sha
+                    ));
+                }
+            }
+        }
+
+        // 4) Утечки: дочерние процессы, fd, сокеты IPC.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let children = ramh_live_children();
+        let fds1 = ramh_fd_count();
+        let (sock_total1, sock_own1) = ramh_ipc_socket_files();
+        eprintln!(
+            "УТЕЧКИ: живых детей {children} | fd {fds0}→{fds1} | сокеты IPC: всего {sock_total0}→{sock_total1}, \
+             свои {sock_own0}→{sock_own1}"
+        );
+        if children != 0 {
+            failures.push(format!(
+                "после всех прогонов живых дочерних процессов: {children}"
+            ));
+        }
+        if fds1 > fds0 + 8 {
+            failures.push(format!("число fd выросло {fds0}→{fds1}"));
+        }
+        if sock_own1 > sock_own0 {
+            failures.push(format!(
+                "собственные сокет-файлы IPC {}→{sock_own1}",
+                sock_own0
+            ));
+        }
+        let _ = file.flush();
+        eprintln!("TSV: {}", tsv.display());
+        assert!(
+            failures.is_empty(),
+            "реальная приёмка не пройдена:\n  {}",
+            failures.join("\n  ")
+        );
+    }
+
     /// Синтетические тесты метрик G6.9 (без моделей/ORT/RAM): корректный
     /// WAV data chunk, p95 из журнала чанков, ps-time, детерминированный
     /// shuffle. Это НЕ реальные измерения — только проверка инструмента.
@@ -5228,8 +6223,11 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
     /// (P≤N, W≤N/P, C≤P×W, T≤16) и не меняться при подготовке настроек —
     /// иначе тест падает, а не выдаёт скрытый кламп за независимую
     /// конфигурацию. Реальные detect()/detect_fresh() — через
-    /// `with_real_measurement` (не замороженный снимок, не env). RAM-допуск
-    /// не обходится: не влезающие кейсы SKIP; паритет подтверждается только
+    /// `with_real_measurement` (не замороженный снимок, не env). Оценка RAM
+    /// — только диагностика (RAM ADVISORY HOTFIX: прежде не вписывающиеся по
+    /// оценке кейсы пропускались); пропуск — только по явному исследовательскому
+    /// стопу `g69_resource_gate` (критическое/неизвестное давление, занятый
+    /// swap). Паритет подтверждается только
     /// при сравнении успешных кейсов И покрытии P1 и P>1 (два однопроцессных
     /// результата не доказывают межпроцессный паритет).
     fn real_parity_pwc_cases(
@@ -5352,23 +6350,18 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
             let planned = cfg.planned_pockets() as usize;
             // Свежий замер на КАЖДЫЙ запуск (detect_fresh, без кэша).
             let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
-            let adm = crate::hwlimits::ram_admission(&cfg, &caps, precision);
+            let asm = crate::hwlimits::assess_ram(&cfg, &caps, precision);
             eprintln!(
                 "[{tag_prefix}/{tag}] P={p} W={w} C={c} T={t} | P×W={} | загрузится {planned} Pocket | {}",
                 p * w,
-                adm.short_line()
+                asm.short_line()
             );
-            if !adm.fits {
-                eprintln!("[{tag_prefix}/{tag}] SKIP по RAM (кейс не исполнялся)");
+            if let Some(why) = g69_resource_gate(&g69_snapshot()) {
+                eprintln!("[{tag_prefix}/{tag}] SKIP_PRESSURE (кейс не исполнялся): {why}");
                 continue;
             }
             let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
             let res = execute_batch(&s, &src, &Arc::new(AtomicBool::new(false)), &emit);
-            if res.summary.contains("Недостаточно оперативной памяти")
-            {
-                eprintln!("[{tag_prefix}/{tag}] SKIP: RAM изменилась между проверкой и стартом");
-                continue;
-            }
             assert_eq!(
                 res.status,
                 JobStatus::Completed,
@@ -5438,7 +6431,7 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
     /// P1W1C1 (1 Pocket) vs P1W2C1 (W при том же числе Pocket) vs P1W2C2
     /// (2 Pocket) vs P2W1C1/P2W1C2 (P>1; C при неизменной загрузке) —
     /// минимум одна P1 и одна P>1 для доказательства межпроцессного
-    /// паритета. P1W3C3/P2W2C2 — если хватает RAM.
+    /// паритета. P1W3C3/P2W2C2 — 4 Pocket.
     ///
     ///   ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
     ///   SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
@@ -5463,15 +6456,14 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
         );
     }
 
-    /// G6.8: то же для FP32 (по умолчанию приложения). 2 Pocket FP32
-    /// требуют ≈3.6 ГиБ с резервом — на загруженной машине кейсы честно
-    /// пропускаются; паритет подтверждается только при покрытии P1 и P>1.
+    /// G6.8: то же для FP32 (по умолчанию приложения). Паритет подтверждается
+    /// только при покрытии P1 и P>1.
     ///
     ///   ORT_DYLIB_PATH=... SHTORM_TEST_VOICE=... \
     ///   cargo test -p pockettts-gui-rust --release --lib real_g68_parity_pwc_fp32 \
     ///     -- --ignored --nocapture --test-threads=1
     #[test]
-    #[ignore = "реальный синтез FP32 (1–4 Pocket): модели + ORT; нужна свободная RAM"]
+    #[ignore = "реальный синтез FP32 (1–4 Pocket): модели + ORT; ~2–4 мин"]
     fn real_g68_parity_pwc_fp32() {
         real_parity_pwc_cases(
             "fp32",
@@ -5609,22 +6601,19 @@ free_at_measurement_mb\tpressure\tswap_used_mb\tswap_free_mb\tcorpus_sha",
             );
             let planned = cfg.planned_pockets() as usize;
             let caps = crate::hwlimits::HardwareCapabilities::detect_fresh();
-            let adm = crate::hwlimits::ram_admission(&cfg, &caps, precision);
+            let asm = crate::hwlimits::assess_ram(&cfg, &caps, precision);
             eprintln!(
                 "[{tag}] P={p} W={w} C={c} T={t} | загрузится {planned} Pocket | {}",
-                adm.short_line()
+                asm.short_line()
             );
-            if !adm.fits {
-                eprintln!("[{tag}] SKIP по RAM (кейс не исполнялся)");
+            // Оценка RAM — диагностика; пропуск только по явному
+            // исследовательскому стопу (критическое давление/занятый swap).
+            if let Some(why) = g69_resource_gate(&g69_snapshot()) {
+                eprintln!("[{tag}] SKIP_PRESSURE (кейс не исполнялся): {why}");
                 continue;
             }
             let emit: Arc<dyn Fn(JobEvent) + Send + Sync> = Arc::new(|_| {});
             let res = execute_batch(&s, &src, &Arc::new(AtomicBool::new(false)), &emit);
-            if res.summary.contains("Недостаточно оперативной памяти")
-            {
-                eprintln!("[{tag}] SKIP: RAM изменилась между проверкой и стартом");
-                continue;
-            }
             assert_eq!(res.status, JobStatus::Completed, "[{tag}] {}", res.summary);
             let report = res.batch.as_ref().expect("отчёт пакета");
             assert_eq!(

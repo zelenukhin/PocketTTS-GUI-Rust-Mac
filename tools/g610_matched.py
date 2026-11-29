@@ -10,7 +10,15 @@ sampling/monitor настройки; footprint для speed-серии выкл�
 Метаданные (session/cohort/sequence/replicate/sampling/parser/...)
 дописываются к 48-колоночной строке G6.9 harness. Валидность строки
 проверяется строго: status=Завершено, config совпал, все чанки и файл
-завершены. SKIP_RAM повторяется ограниченно; прочие ошибки не маскируются.
+завершены. Исследовательский стоп (SKIP_PRESSURE: критическое/неизвестное
+давление памяти ОС или занятый swap — явные сигналы реальных ресурсов;
+strict-режим пропускает и warning для сравнимости условий блоков)
+повторяется ограниченно; прочие ошибки не маскируются.
+
+RAM ADVISORY HOTFIX (PR №3): эвристическая оценка доступной RAM больше НЕ
+исключает кейсы (прежде — SKIP_RAM по `!fits`, из-за чего потенциально
+рабочие топологии 3P/4P FP32 не измерялись). Оценка пишется в TSV как
+диагностика (adm_*), решают только реальные сигналы ресурсов.
 """
 import argparse
 import csv
@@ -112,6 +120,7 @@ def run_case(args, cfg, rep, seq, sampling, temp_root, log_root):
             "SHTORM_G69_TSV": str(tmp),
             "SHTORM_G69_FOOTPRINT": "1" if sampling == "memory" else "0",
             "SHTORM_G69_SHUFFLE_SEED": str(args.seed),
+            "SHTORM_G69_OUT": str(Path(args.workdir).resolve() / "g69"),
         })
         if args.corpus:
             env["SHTORM_G69_CORPUS"] = str(Path(args.corpus).resolve())
@@ -136,13 +145,14 @@ def run_case(args, cfg, rep, seq, sampling, temp_root, log_root):
                                 last_reason])
             return None
         status = row[11]
-        if status == "SKIP_RAM" and attempt < args.retries:
-            last_reason = "SKIP_RAM"
-            print(f"[{tag}] SKIP_RAM; повтор {attempt}/{args.retries}",
+        skipped = status.startswith("SKIP")  # SKIP_PRESSURE — стоп по ресурсам
+        if skipped and attempt < args.retries:
+            last_reason = status
+            print(f"[{tag}] {status}; повтор {attempt}/{args.retries}",
                   file=sys.stderr)
             continue
-        if status == "SKIP_RAM":
-            last_reason = "SKIP_RAM после исчерпания повторов"
+        if skipped:
+            last_reason = f"{status} после исчерпания повторов"
         # Строгая проверка: успех — только полностью завершённый кейс.
         cfg_ok = (row[5], row[6], row[7], row[8]) == (str(p), str(w), str(c), str(t))
         try:
@@ -170,8 +180,9 @@ def run_case(args, cfg, rep, seq, sampling, temp_root, log_root):
             last_reason = "; ".join(bits) or "invalid"
         finished = now_utc()
         meta = [args.session, args.cohort, seq, rep, sampling,
-                args.parser_version, args.git_head, "v4", attempt, started,
-                finished, cfg_str(cfg), "1" if valid else "0", last_reason]
+                args.parser_version, args.git_head, args.policy_meta, attempt,
+                started, finished, cfg_str(cfg), "1" if valid else "0",
+                last_reason]
         append_tsv(args.tsv, ALL_COLS, row + meta)
         print(f"[{tag}] {status} valid={int(valid)} "
               f"rtf={row[17]} chunks={row[28]}/{row[29]}"
@@ -247,6 +258,10 @@ def main():
     ap.add_argument("--seed", type=int, default=610)
     ap.add_argument("--parser-version", default="g69_phys_peak_v1")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--workdir", default="out/g610",
+                    help="каталог tmp/logs/summary серий (по умолчанию out/g610)")
+    ap.add_argument("--policy-meta", default="ram-advisory",
+                    help="метка политики в policy_meta (v4 — серии до hotfix)")
     args = ap.parse_args()
     args.tsv = Path(args.tsv)
     args.failures = Path(args.failures)
@@ -264,8 +279,8 @@ def main():
         for i, (cfg, rep) in enumerate(queue, 1):
             print(i, rep, cfg_str(cfg))
         return
-    temp_root = ROOT / "out/g610/tmp"
-    log_root = ROOT / "out/g610/logs"
+    temp_root = ROOT / args.workdir / "tmp"
+    log_root = ROOT / args.workdir / "logs"
     temp_root.mkdir(parents=True, exist_ok=True)
     log_root.mkdir(parents=True, exist_ok=True)
     print(f"session={args.session} cohort={args.cohort} cases={len(queue)} "
@@ -273,7 +288,7 @@ def main():
     for seq, (cfg, rep) in enumerate(queue, 1):
         run_case(args, cfg, rep, seq, args.sampling, temp_root, log_root)
     summarize(args.tsv, args.cohort,
-              ROOT / f"out/g610/{args.cohort}_summary.csv")
+              ROOT / args.workdir / f"{args.cohort}_summary.csv")
 
 
 if __name__ == "__main__":

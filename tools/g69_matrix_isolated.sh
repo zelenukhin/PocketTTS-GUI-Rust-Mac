@@ -1,7 +1,9 @@
 #!/bin/zsh
 # G6.9 матрица по ОДНОМУ кейсу на процесс (свежий замер RAM, без
-# накопления памяти между прогонами). Admission не обходится: SKIP_RAM
-# повторяется ограниченно (память на стенде колеблется), не бесконечно.
+# накопления памяти между прогонами). Оценка RAM кейсы не исключает (RAM
+# ADVISORY HOTFIX); SKIP_PRESSURE — исследовательский стоп по реальным
+# сигналам (критическое/неизвестное давление, занятый swap), повторяется
+# ограниченно, не бесконечно.
 #   tools/g69_matrix_isolated.sh <group> [configs] [repeats]
 # configs: "P,W,C,T;P,W,C,T;…" (по умолчанию P1W1C1 T=1..4)
 set -euo pipefail
@@ -25,8 +27,8 @@ for cfg in ${(s:;:)configs}; do
         SHTORM_G69_TSV="$tsv" \
         cargo test -p pockettts-gui-rust --release --lib real_g69_matrix \
           -- --ignored --nocapture --test-threads=1 2>&1) || true
-      echo "$log" | grep -E "P=.*r$rep:|SKIP_RAM|ABORTED|error" | tail -2
-      if echo "$log" | grep -q "SKIP_RAM"; then
+      echo "$log" | grep -E "P=.*r$rep:|SKIP_PRESSURE|ABORTED|error" | tail -2
+      if echo "$log" | grep -q "SKIP_PRESSURE"; then
         sleep 8
         continue
       fi
@@ -34,7 +36,7 @@ for cfg in ${(s:;:)configs}; do
       break
     done
     if (( ok == 0 )); then
-      echo "NOTE: $group P=$cfg r$rep остался SKIP_RAM после $retries попыток" >&2
+      echo "NOTE: $group P=$cfg r$rep остался SKIP_PRESSURE после $retries попыток" >&2
     fi
   done
 done

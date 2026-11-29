@@ -26,27 +26,44 @@ mv deps/onnxruntime-osx-arm64-1.23.2 deps/onnxruntime
 
 ```bash
 cargo build --release -p pockettts-gui-rust   # GUI: target/release/PocketTTS-GUI-Rust
-cargo test --workspace                        # 340 тестов, все зелёные (2026-11-28)
+cargo test --workspace                        # 381 passed / 0 failed / 23 ignored (2026-11-29)
 ```
 
 ## Параллельная обработка (G6.8)
 
 Диапазоны P/W/C/T определяются реальными характеристиками компьютера
 (N = `available_parallelism`, без таблиц процессоров): P 1..=N,
-W 1..=floor(N/P), C 1..=P×W, T 1..=16. Доступная RAM на macOS
-оценивается нативным `host_statistics64(HOST_VM_INFO64)` (G6.8-FIX/B1):
-`free` + доля ВЕРХНЕЙ границы file-backed inactive
-(`U=min(inactive, external)`): U при Normal (калибровка v4), U/4 при
-Warning, 0 при Critical/Unknown; оценка ограничена physical total; swap
-не кредитуется; purgeable/speculative не складываются. Это явно ограниченная эвристика (истинное пересечение
-лежит в [L,U]), не гарантия. Перед запуском синтеза RAM проверяется
-свежим замером, недостаток — отказ с точными числами и «свободно на
-момент замера» (настройки не подменяются). Детали и формулы —
-`docs/PARALLEL_LIMITS.md`. Диагностика: `SHTORM_GUI_RAM_ASSUME_MB=<МиБ>`
-(подмена оценки, production). Real-тесты включают настоящие
-detect()/detect_fresh() через thread-local `with_real_measurement()`
-(process-global env не нужен).
-Реальная матрица на этой машине:
+W 1..=floor(N/P), C 1..=P×W, T 1..=16. Профили «Оптимальный»/
+«Производительный» задают цель по N, модели и точности (G6.10).
+
+**RAM — предупреждение, не запрет (PR №3).** До v1.2 включительно
+эвристическая оценка доступной памяти была жёстким допуском запуска и
+урезала профили; на 16-ГиБ Mac при обычной фоновой нагрузке это блокировало
+даже один Pocket. Теперь оценка (нативный `host_statistics64`, формула v4:
+`free` + file-backed inactive с учётом давления; см.
+`docs/PARALLEL_LIMITS.md` §4) — только диагностический ориентир: перед
+запуском GUI показывает предупреждение («Оценка потребности с запасом: …;
+оценка доступной: …; возможна нехватка памяти, синтез будет запущен с
+выбранными параметрами»), кнопка «Запустить синтез» остаётся доступной.
+Жёстко проверяются только структурные ограничения P/W/C/T. Реальные
+ошибки выделения памяти обрабатываются штатно; защита от OOM-kill самого
+GUI не обещается. Отчёт — `docs/RAM_ADVISORY_HOTFIX.md`.
+Real-тесты включают настоящие detect()/detect_fresh() через thread-local
+`with_real_measurement()` (process-global env не нужен;
+`SHTORM_GUI_RAM_ASSUME_MB` удалён).
+
+Реальная приёмка RAM advisory на этой машине (single/batch, P1/P2,
+FP32/INT8, отмена/перезапись, паритет):
+
+```bash
+ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
+SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
+cargo test -p pockettts-gui-rust --release --lib real_ramh_acceptance \
+  -- --ignored --nocapture --test-threads=1
+```
+
+Реальная матрица на этой машине (исследовательский harness; пропуск —
+только по критическому давлению/занятому swap, не по оценке):
 
 ```bash
 ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \

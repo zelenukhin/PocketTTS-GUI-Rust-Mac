@@ -1,5 +1,12 @@
 # G6.8-FIX — отчёт (контрольная точка B)
 
+> **Уточнение PR №3 («RAM ADVISORY HOTFIX», 2026-11-29).** Отчёт —
+> историческая запись этапа G6.8. Описанный здесь жёсткий RAM-допуск
+> (`ram_admission`, `hardware_ram_preflight`, отказ по эвристической
+> оценке), fallback min(total/2, 4096) и `SHTORM_GUI_RAM_ASSUME_MB`
+> УДАЛЕНЫ: с PR №3 оценка RAM — предупреждение, а не условие запуска
+> (docs/PARALLEL_LIMITS.md §4a, docs/RAM_ADVISORY_HOTFIX.md).
+
 Дата: 2026-11-28. Платформа: macOS 13.7.8 (22.6.0, arm64), MacBook Air M1
 (8 логических ядер, 16 ГиБ), ONNX Runtime 1.23.2 arm64, Rust stable.
 

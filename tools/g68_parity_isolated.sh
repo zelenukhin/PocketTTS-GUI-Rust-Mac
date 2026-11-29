@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Изолированный production parity: ОДИН кейс = ОДИН процесс (свежий замер
-# RAM, без накопления аллокаций/кэша между кейсами). Не обходит admission.
+# RAM, без накопления аллокаций/кэша между кейсами). Оценка RAM кейсы не
+# исключает (RAM ADVISORY HOTFIX); пропуск — только SKIP_PRESSURE.
 #   tools/g68_parity_isolated.sh int8|fp32|rules
 set -euo pipefail
 cd "${0:A:h}/.."
@@ -51,7 +52,7 @@ for tag in $tags; do
     [[ "$tag" == p1* ]] && saw_p1=1
     [[ "$tag" == p2* ]] && saw_multi=1
   else
-    printf '%s\tSKIP_RAM_OR_FAIL\t\t\n' "$tag" >> "$out"
+    printf '%s\tSKIP_OR_FAIL\t\t\n' "$tag" >> "$out"
     skipped=$((skipped+1))
   fi
 done
