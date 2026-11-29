@@ -4626,7 +4626,17 @@ mod tests {
     /// фиксируется в TSV (pre/max_pressure). Пропуск — только:
     /// - давление Critical/Unknown (система уже сигнализирует, или сигнал
     ///   недоступен);
-    /// - занято ≥ 2 ГиБ swap.
+    /// - swap вырос относительно базовой линии серии на ≥ 2 ГиБ.
+    ///
+    /// PRODUCTIVE MAX THROUGHPUT (PR №5): базовая линия swap передаётся
+    /// раннером (`SHTORM_G69_SWAP_BASE_MB`) — это тот же критерий роста,
+    /// что уже использует `G69Monitor` ВО ВРЕМЯ прогона. Абсолютный порог
+    /// «занято ≥ 2048 МиБ» остаётся fallback'ом, когда базовая линия не
+    /// задана: на стенде после прежних сессий swap может быть занят
+    /// сторонними приложениями (замер: 3940–3948 МиБ при pressure normal и
+    /// неизменном значении), и абсолютное число не означает активной
+    /// подкачки. Решает рост swap/критическое давление, а не накопленное
+    /// значение.
     fn g69_resource_gate(snap: &G69Snap) -> Option<String> {
         if snap.pressure < 0 {
             return Some("давление памяти неизвестно".to_string());
@@ -4634,8 +4644,24 @@ mod tests {
         if snap.pressure >= 4 {
             return Some(format!("давление памяти critical ({})", snap.pressure));
         }
-        if snap.swap_used_mb >= 2048 {
-            return Some(format!("занято swap {} МиБ ≥ 2048", snap.swap_used_mb));
+        match std::env::var("SHTORM_G69_SWAP_BASE_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            Some(base) => {
+                let limit = base.saturating_add(2048);
+                if snap.swap_used_mb >= limit {
+                    return Some(format!(
+                        "swap вырос до {} МиБ (база {base} МиБ, порог роста 2048)",
+                        snap.swap_used_mb
+                    ));
+                }
+            }
+            None => {
+                if snap.swap_used_mb >= 2048 {
+                    return Some(format!("занято swap {} МиБ ≥ 2048", snap.swap_used_mb));
+                }
+            }
         }
         None
     }
