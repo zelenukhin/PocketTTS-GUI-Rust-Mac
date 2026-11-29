@@ -26,6 +26,7 @@ import datetime as dt
 import json
 import os
 import random
+import re
 import statistics
 import subprocess
 import sys
@@ -63,6 +64,23 @@ def git_head():
         ).strip()
     except Exception:
         return "unknown"
+
+
+def read_swap_used_mb():
+    """Занятый swap, МиБ (None, если системный API не ответил).
+
+    PR №5: значение фиксируется ОДИН раз в начале серии и передаётся
+    harness'у как базовая линия; gate/монитор решают по РОСТУ swap, а не
+    по накопленному сторонними приложениями значению.
+    """
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "vm.swapusage"], text=True, timeout=10
+        )
+        m = re.search(r"used = ([0-9.]+)M", out)
+        return int(float(m.group(1))) if m else None
+    except Exception:
+        return None
 
 
 def parse_cfg(raw):
@@ -122,6 +140,8 @@ def run_case(args, cfg, rep, seq, sampling, temp_root, log_root):
             "SHTORM_G69_SHUFFLE_SEED": str(args.seed),
             "SHTORM_G69_OUT": str(Path(args.workdir).resolve() / "g69"),
         })
+        if args.swap_base_mb is not None:
+            env["SHTORM_G69_SWAP_BASE_MB"] = str(args.swap_base_mb)
         if args.corpus:
             env["SHTORM_G69_CORPUS"] = str(Path(args.corpus).resolve())
         cmd = [
@@ -257,6 +277,9 @@ def main():
     ap.add_argument("--retries", type=int, default=2)
     ap.add_argument("--seed", type=int, default=610)
     ap.add_argument("--parser-version", default="g69_phys_peak_v1")
+    ap.add_argument("--swap-baseline-mb", type=int, default=-1,
+                    help="базовая линия swap, МиБ (-1 — замерить сейчас; "
+                         "gate решает по росту, PR №5)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--workdir", default="out/g610",
                     help="каталог tmp/logs/summary серий (по умолчанию out/g610)")
@@ -266,6 +289,16 @@ def main():
     args.tsv = Path(args.tsv)
     args.failures = Path(args.failures)
     args.git_head = git_head()
+    args.swap_base_mb = (args.swap_baseline_mb
+                         if args.swap_baseline_mb >= 0
+                         else read_swap_used_mb())
+    if args.swap_base_mb is not None:
+        args.policy_meta = f"{args.policy_meta};swap_base_mb={args.swap_base_mb}"
+        print(f"swap baseline (PR №5): {args.swap_base_mb} МиБ "
+              f"(порог роста 2048)", file=sys.stderr)
+    else:
+        print("swap baseline: n/a — harness применит абсолютный порог 2048 МиБ",
+              file=sys.stderr)
     configs = [parse_cfg(x) for x in args.configs.split(";") if x]
     if not configs:
         raise SystemExit("пустой список конфигураций")

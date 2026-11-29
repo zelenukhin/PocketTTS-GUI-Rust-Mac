@@ -4626,7 +4626,17 @@ mod tests {
     /// фиксируется в TSV (pre/max_pressure). Пропуск — только:
     /// - давление Critical/Unknown (система уже сигнализирует, или сигнал
     ///   недоступен);
-    /// - занято ≥ 2 ГиБ swap.
+    /// - swap вырос относительно базовой линии серии на ≥ 2 ГиБ.
+    ///
+    /// PRODUCTIVE MAX THROUGHPUT (PR №5): базовая линия swap передаётся
+    /// раннером (`SHTORM_G69_SWAP_BASE_MB`) — это тот же критерий роста,
+    /// что уже использует `G69Monitor` ВО ВРЕМЯ прогона. Абсолютный порог
+    /// «занято ≥ 2048 МиБ» остаётся fallback'ом, когда базовая линия не
+    /// задана: на стенде после прежних сессий swap может быть занят
+    /// сторонними приложениями (замер: 3940–3948 МиБ при pressure normal и
+    /// неизменном значении), и абсолютное число не означает активной
+    /// подкачки. Решает рост swap/критическое давление, а не накопленное
+    /// значение.
     fn g69_resource_gate(snap: &G69Snap) -> Option<String> {
         if snap.pressure < 0 {
             return Some("давление памяти неизвестно".to_string());
@@ -4634,8 +4644,24 @@ mod tests {
         if snap.pressure >= 4 {
             return Some(format!("давление памяти critical ({})", snap.pressure));
         }
-        if snap.swap_used_mb >= 2048 {
-            return Some(format!("занято swap {} МиБ ≥ 2048", snap.swap_used_mb));
+        match std::env::var("SHTORM_G69_SWAP_BASE_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            Some(base) => {
+                let limit = base.saturating_add(2048);
+                if snap.swap_used_mb >= limit {
+                    return Some(format!(
+                        "swap вырос до {} МиБ (база {base} МиБ, порог роста 2048)",
+                        snap.swap_used_mb
+                    ));
+                }
+            }
+            None => {
+                if snap.swap_used_mb >= 2048 {
+                    return Some(format!("занято swap {} МиБ ≥ 2048", snap.swap_used_mb));
+                }
+            }
         }
         None
     }
@@ -6162,6 +6188,160 @@ ram_warning_logged\tram_ram_dup_logged\tsummary";
         assert!(
             failures.is_empty(),
             "реальная приёмка не пройдена:\n  {}",
+            failures.join("\n  ")
+        );
+    }
+
+    /// PRODUCTIVE MAX THROUGHPUT (PR №5): production-приёмка выбранных
+    /// целей Productive (single и batch, 4 модели/точности), детерминизм
+    /// single↔batch при фиксированном T/seed, паритет Fast FP32 с
+    /// историческим SHA (T=2 — синтез не менялся), отмена/повтор на целевой
+    /// конфигурации без публикации и без живых дочерних процессов.
+    ///
+    ///   ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
+    ///   SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
+    ///   cargo test -p pockettts-gui-rust --release --lib real_pmt_targets_acceptance \
+    ///     -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "реальные цели Productive: модели + ORT; ~3–5 мин"]
+    fn real_pmt_targets_acceptance() {
+        let _real = crate::hwlimits::with_real_measurement();
+        let root = find_project_root().expect("корень проекта (Cargo.toml + deps)");
+        let onnx_base = root.join("models");
+        if !onnx_base.join("ru-v2-fast/flow_lm_main.onnx").is_file()
+            || !onnx_base.join("ru-v2-slow/flow_lm_main.onnx").is_file()
+        {
+            eprintln!("SKIP: нет моделей в {}", onnx_base.display());
+            return;
+        }
+        let voice = std::env::var("SHTORM_TEST_VOICE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(real_voice_path()));
+        if !voice.is_file() {
+            eprintln!("SKIP: нет голоса {}", voice.display());
+            return;
+        }
+        let ort = root.join("deps/onnxruntime/lib/libonnxruntime.dylib");
+        if ort.is_file() && std::env::var_os("ORT_DYLIB_PATH").is_none() {
+            std::env::set_var("ORT_DYLIB_PATH", &ort);
+        }
+        // Выбранные цели PR №5 (W, T; C=W, P=1).
+        let cases = [
+            ("pmt_fast_fp32", ModelChoice::Fast, 4u32, 2u32),
+            ("pmt_fast_int8", ModelChoice::FastInt8, 4, 4),
+            ("pmt_slow_fp32", ModelChoice::Slow, 4, 2),
+            ("pmt_slow_int8", ModelChoice::SlowInt8, 4, 2),
+        ];
+        let mut failures: Vec<String> = Vec::new();
+        let mut fast_fp32_sha: Option<String> = None;
+        let mut fast_int8_sha: Option<String> = None;
+        for (tag, model, w, t) in cases {
+            let mut shas: Vec<(String, String)> = Vec::new();
+            for mode in ["single", "batch"] {
+                let r = ramh_real_case(
+                    &onnx_base,
+                    &voice,
+                    &format!("{tag}_{mode}"),
+                    mode,
+                    model,
+                    1,
+                    w,
+                    w,
+                    t,
+                    false,
+                    None,
+                    None,
+                );
+                if r.status != JobStatus::Completed {
+                    failures.push(format!("{tag}/{mode}: {:?}", r.status));
+                    continue;
+                }
+                // P=1 batch загружает min(W, C) = W Pocket; single-путь
+                // отчёт о пуле не возвращает (n/a) — проверяем только batch.
+                if mode == "batch" {
+                    let loaded = r.row[13].clone();
+                    if loaded != w.to_string() {
+                        failures.push(format!("{tag}/{mode}: Pocket {loaded} ≠ {w}"));
+                    }
+                }
+                match (tag, mode) {
+                    ("pmt_fast_fp32", "single") => fast_fp32_sha = Some(r.sha.clone()),
+                    ("pmt_fast_int8", "single") => fast_int8_sha = Some(r.sha.clone()),
+                    _ => {}
+                }
+                shas.push((mode.to_string(), r.sha));
+            }
+            if shas.len() == 2 && shas[0].1 != shas[1].1 {
+                failures.push(format!(
+                    "{tag}: single/batch SHA различаются ({} vs {})",
+                    &shas[0].1[..12.min(shas[0].1.len())],
+                    &shas[1].1[..12.min(shas[1].1.len())]
+                ));
+            }
+        }
+        if let Some(sha) = fast_fp32_sha {
+            if sha != RAMH_SHA_FP32 {
+                failures.push(format!("Fast FP32 T=2: SHA {sha} ≠ историческому"));
+            }
+        }
+        // Отмена/повтор на целевой Fast INT8 W4/T4: отмена не публикует
+        // результат (final нет, .partial остаётся), повтор завершается тем же
+        // SHA, что single-прогон выше.
+        let d = tmpdir("pmt_cancel");
+        let cancel = ramh_real_case(
+            &onnx_base,
+            &voice,
+            "pmt_fast_int8_cancel",
+            "single",
+            ModelChoice::FastInt8,
+            1,
+            4,
+            4,
+            4,
+            true,
+            None,
+            Some(&d),
+        );
+        if !(cancel.status == JobStatus::Cancelled
+            && cancel.final_path.is_none()
+            && cancel.partial_path.as_ref().is_some_and(|p| p.is_file()))
+        {
+            failures.push(format!(
+                "отмена: {:?}, final {:?}, partial {:?}",
+                cancel.status, cancel.final_path, cancel.partial_path
+            ));
+        }
+        let rerun = ramh_real_case(
+            &onnx_base,
+            &voice,
+            "pmt_fast_int8_rerun",
+            "single",
+            ModelChoice::FastInt8,
+            1,
+            4,
+            4,
+            4,
+            false,
+            Some(true),
+            Some(&d),
+        );
+        if rerun.status != JobStatus::Completed || rerun.bytes == 0 {
+            failures.push(format!("повтор после отмены: {:?}", rerun.status));
+        } else if let Some(sha) = fast_int8_sha {
+            if rerun.sha != sha {
+                failures.push("повтор после отмены: SHA отличается от single".to_string());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let children = ramh_live_children();
+        if children != 0 {
+            failures.push(format!(
+                "живых дочерних процессов после приёмки: {children}"
+            ));
+        }
+        assert!(
+            failures.is_empty(),
+            "приёмка Productive не пройдена:\n  {}",
             failures.join("\n  ")
         );
     }

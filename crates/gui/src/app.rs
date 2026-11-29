@@ -1890,9 +1890,10 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
             let optimal = ui
                 .button("Оптимальный")
                 .on_hover_text("Баланс скорости, RAM и времени первого результата");
-            let productive = ui
-                .button("Производительный")
-                .on_hover_text("Приоритет общей скорости пакетной обработки (больше ресурсов)");
+            let productive = ui.button("Производительный").on_hover_text(
+                "Максимальная скорость длительного синтеза; может требовать \
+                     больше памяти",
+            );
             if optimal.clicked() {
                 if let Some(sel) =
                     ParallelSettings::select_preset(ParallelProfile::Optimal, s.model, &caps)
@@ -1910,6 +1911,10 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                 secondary_label(ui, format!("Режим: {}", cfg.profile.label()));
             });
         });
+        // PR №5: краткая подпись смысла «Производительного» (без таблиц).
+        if cfg.profile == ParallelProfile::Productive {
+            hint(ui, "Приоритет скорости, может требовать больше памяти");
+        }
         // правки полей выполняются в копиях (две колонки — два замыкания);
         // слияние и перевод профиля в «Свой» — после two_columns
         let ranges = crate::hwlimits::combo_ranges(&cfg, &caps);
@@ -3541,8 +3546,8 @@ mod tests {
 
     /// §2: фактический клик по кнопкам профиля (не только pure helper) при
     /// оценке RAM 2381 МиБ применяет ЦЕЛЕВЫЕ значения: Fast INT8
-    /// «Производительный» → P1 W4 C4 T2, «Оптимальный» → P1 W2 C2 T3; режим
-    /// (подпись «Режим: …») и числовые поля следуют за выбором.
+    /// «Производительный» → P1 W4 C4 T4 (PR №5), «Оптимальный» → P1 W2 C2 T3;
+    /// режим (подпись «Режим: …») и числовые поля следуют за выбором.
     #[test]
     fn ramh_gui_click_applies_target_at_low_ram_estimate() {
         let _caps = crate::hwlimits::inject_caps(crate::hwlimits::HardwareCapabilities::new(
@@ -3571,8 +3576,8 @@ mod tests {
         let full = ramh_frame(&mut app, &ctx, ramh_click(prod.center()));
         assert_eq!(
             tuple(&app.settings.parallel_cpu),
-            (1, 4, 4, 2),
-            "клик «Производительный» применяет цель W4/T2, а не урезанную по оценке RAM"
+            (1, 4, 4, 4),
+            "клик «Производительный» применяет цель W4/T4, а не урезанную по оценке RAM"
         );
         assert_eq!(
             app.settings.parallel_cpu.profile,
@@ -3590,6 +3595,90 @@ mod tests {
             app.settings.parallel_cpu.profile,
             crate::settings::ParallelProfile::Optimal
         );
+    }
+
+    /// PR №5: реальные клики по профилям для всех четырёх групп моделей при
+    /// низкой оценке RAM (0 МиБ). «Производительный» применяет измеренные
+    /// цели, «Оптимальный» не изменился, Custom не получает Fast/Slow-чисел;
+    /// краткая подпись «Приоритет скорости…» видна и не содержит таблиц.
+    #[test]
+    fn pmt_gui_profile_targets_and_caption() {
+        let _caps = crate::hwlimits::inject_caps(crate::hwlimits::HardwareCapabilities::new(
+            8,
+            Some(16 * 1024),
+            Some(0),
+        ));
+        let conf = close_sandbox("pmt_profiles");
+        let mut app = ShtormApp::with_conf_path(conf);
+        app.settings.pauses_open = true;
+        let ctx = egui::Context::default();
+        ctx.style_mut(|st| st.animation_time = 0.0);
+        // Стартуем с ручной конфигурации: клики профилей должны её заменить.
+        app.settings.parallel_cpu = crate::settings::ParallelSettings {
+            profile: crate::settings::ParallelProfile::Custom,
+            processes: 1,
+            workers_per_process: 2,
+            max_concurrent_chunks: 2,
+            ort_threads: 2,
+        };
+
+        let click = |app: &mut ShtormApp, ctx: &egui::Context, label: &str| {
+            let full = ramh_frame(app, ctx, vec![]);
+            let rect = ramh_text_rect(&full, label).expect("кнопка отрисована");
+            ramh_frame(app, ctx, ramh_click(rect.center()))
+        };
+
+        // Fast FP32: Optimal W2/T2, Productive W4/T2 + подпись.
+        app.settings.model = ModelChoice::Fast;
+        click(&mut app, &ctx, "Оптимальный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 2, 2, 2));
+        let full = click(&mut app, &ctx, "Производительный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 4, 4, 2));
+        assert_eq!(
+            app.settings.parallel_cpu.profile,
+            crate::settings::ParallelProfile::Productive
+        );
+        assert!(
+            !ramh_texts_containing(&full, "Приоритет скорости, может требовать больше памяти")
+                .is_empty(),
+            "краткая подпись Productive видна"
+        );
+        assert!(
+            !ramh_texts_containing(&full, "Режим: Производительный").is_empty(),
+            "подпись режима обновилась"
+        );
+
+        // Fast INT8: Optimal W2/T3, Productive W4/T4.
+        app.settings.model = ModelChoice::FastInt8;
+        click(&mut app, &ctx, "Производительный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 4, 4, 4));
+        click(&mut app, &ctx, "Оптимальный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 2, 2, 3));
+
+        // Slow FP32: Optimal W1/T4, Productive W4/T2.
+        app.settings.model = ModelChoice::Slow;
+        click(&mut app, &ctx, "Производительный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 4, 4, 2));
+        click(&mut app, &ctx, "Оптимальный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 1, 1, 4));
+
+        // Slow INT8: Optimal W2/T4, Productive W4/T2.
+        app.settings.model = ModelChoice::SlowInt8;
+        click(&mut app, &ctx, "Производительный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 4, 4, 2));
+        click(&mut app, &ctx, "Оптимальный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 2, 2, 4));
+
+        // Custom ONNX: Productive=Optimal (Fast/Slow-числа не переносятся).
+        app.settings.model = ModelChoice::Custom;
+        click(&mut app, &ctx, "Производительный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 1, 1, 4));
+        assert_eq!(
+            app.settings.parallel_cpu.profile,
+            crate::settings::ParallelProfile::Productive
+        );
+        click(&mut app, &ctx, "Оптимальный");
+        assert_eq!(ramh_tuple(&app.settings.parallel_cpu), (1, 1, 1, 4));
     }
 
     fn ramh_tuple(s: &crate::settings::ParallelSettings) -> (u32, u32, u32, u32) {
