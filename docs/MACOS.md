@@ -26,7 +26,33 @@ mv deps/onnxruntime-osx-arm64-1.23.2 deps/onnxruntime
 
 ```bash
 cargo build --release -p pockettts-gui-rust   # GUI: target/release/PocketTTS-GUI-Rust
-cargo test --workspace                        # 309 тестов, все зелёные (2026-11-15)
+cargo test --workspace                        # 340 тестов, все зелёные (2026-11-28)
+```
+
+## Параллельная обработка (G6.8)
+
+Диапазоны P/W/C/T определяются реальными характеристиками компьютера
+(N = `available_parallelism`, без таблиц процессоров): P 1..=N,
+W 1..=floor(N/P), C 1..=P×W, T 1..=16. Доступная RAM на macOS
+оценивается нативным `host_statistics64(HOST_VM_INFO64)` (G6.8-FIX/B1):
+`free` + доля ВЕРХНЕЙ границы file-backed inactive
+(`U=min(inactive, external)`): U при Normal (калибровка v4), U/4 при
+Warning, 0 при Critical/Unknown; оценка ограничена physical total; swap
+не кредитуется; purgeable/speculative не складываются. Это явно ограниченная эвристика (истинное пересечение
+лежит в [L,U]), не гарантия. Перед запуском синтеза RAM проверяется
+свежим замером, недостаток — отказ с точными числами и «свободно на
+момент замера» (настройки не подменяются). Детали и формулы —
+`docs/PARALLEL_LIMITS.md`. Диагностика: `SHTORM_GUI_RAM_ASSUME_MB=<МиБ>`
+(подмена оценки, production). Real-тесты включают настоящие
+detect()/detect_fresh() через thread-local `with_real_measurement()`
+(process-global env не нужен).
+Реальная матрица на этой машине:
+
+```bash
+ORT_DYLIB_PATH=deps/onnxruntime/lib/libonnxruntime.dylib \
+SHTORM_TEST_VOICE="/Volumes/T7/Temp/models/Microsoft Brian.wav" \
+cargo test -p pockettts-gui-rust --release --lib real_g68_m1_matrix \
+  -- --ignored --nocapture --test-threads=1
 ```
 
 ## Ускорение на M1

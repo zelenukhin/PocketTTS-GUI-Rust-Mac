@@ -1279,14 +1279,29 @@ mod imp {
 
     pub struct PipeServer {
         listener: UnixListener,
+        /// Путь привязанного сокета. Опустошается при передаче владения
+        /// сокет-файлом в `PipeEnd` (accept): Drop не должен удалять путь,
+        /// которым уже владеет принятое соединение.
         name: String,
         /// Малый буфер отправки (SO_SNDBUF) для тестов зависшей записи.
         sndbuf: Option<u32>,
     }
 
+    /// Ёмкость `sun_path` (байты, включая завершающий NUL). macOS: 104,
+    /// Linux: 108. Путь длиннее не примет `bind` (ENAMETOOLONG) — имена
+    /// подбираются в коротком каталоге.
+    #[cfg(target_os = "macos")]
+    pub(crate) const SUN_PATH_CAP: usize = 104;
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) const SUN_PATH_CAP: usize = 108;
+
     impl Drop for PipeServer {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.name);
+            // Пустое имя — владение сокет-файлом передано PipeEnd::accept
+            // (или он уже удалён): повторное удаление не выполняется.
+            if !self.name.is_empty() {
+                let _ = std::fs::remove_file(&self.name);
+            }
         }
     }
 
@@ -1298,38 +1313,71 @@ mod imp {
         /// Размер буфера — параметр Windows-пип; для доменного сокета
         /// буфер ядра управляется ОС, аргумент игнорируется.
         pub fn create_unique_sized(tag: &str, buffer_bytes: u32) -> io::Result<Self> {
-            let dir = std::env::temp_dir();
-            for attempt in 0..100 {
-                let name = format!(
-                    "{}/pockettts-{}-{}-{}.sock",
-                    dir.display(),
-                    tag,
-                    std::process::id(),
-                    attempt
-                );
-                match UnixListener::bind(&name) {
-                    Ok(listener) => {
-                        return Ok(Self {
-                            listener,
-                            name,
-                            sndbuf: (buffer_bytes > 0).then_some(buffer_bytes),
-                        });
+            Self::create_in_dirs(&socket_dirs(), tag, buffer_bytes)
+        }
+
+        /// Привязка в первом подходящем каталоге: длинный путь
+        /// (sun_path, 104 байта на macOS) пропускается.
+        ///
+        /// R19/R22: имя содержит pid + МОНОТОННЫЙ суффикс времени — два
+        /// вызова в одном процессе (и после PID-reuse) не могут получить
+        /// одно и то же имя. Это принципиально: попытка «проверить
+        /// живость» чужого сокета через `connect` создавала бы лишнее
+        /// соединение и могла занять accept-слот ЧУЖОГО сервера (клиент
+        /// приходил не с тем PID). Освободившиеся имена не переиспользуются.
+        pub(crate) fn create_in_dirs(
+            dirs: &[std::path::PathBuf],
+            tag: &str,
+            buffer_bytes: u32,
+        ) -> io::Result<Self> {
+            // Осевшие СВОИ файлы (тот же pid) старше 5 минут удаляются:
+            // живой сервер ждёт клиента не дольше CHILD_CONNECT_TIMEOUT
+            // (60 с), поэтому возраст > 5 мин означает аварию процесса.
+            for dir in dirs {
+                cleanup_stale_own(dir, std::process::id(), Duration::from_secs(300));
+            }
+            let mut last_err = None;
+            for dir in dirs {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                for attempt in 0..100 {
+                    let name = format!(
+                        "{}/pockettts-{}-{}-{}-{}.sock",
+                        dir.display(),
+                        tag,
+                        std::process::id(),
+                        nanos,
+                        attempt
+                    );
+                    if name.len() + 1 > SUN_PATH_CAP {
+                        // Этот каталог не подходит — следующий кандидат.
+                        break;
                     }
-                    // занято живым сокетом (EADDRINUSE) или остался осевший
-                    // файл от прошлого процесса (на macOS bind по существующему
-                    // пути возвращает EEXIST) — следующая попытка с новым суффиксом
-                    Err(e)
-                        if e.raw_os_error() == Some(libc::EADDRINUSE)
-                            || e.raw_os_error() == Some(libc::EEXIST) =>
-                    {
-                        continue
+                    match UnixListener::bind(&name) {
+                        Ok(listener) => {
+                            return Ok(Self {
+                                listener,
+                                name,
+                                sndbuf: (buffer_bytes > 0).then_some(buffer_bytes),
+                            });
+                        }
+                        // Практически недостижимо (имя уникально): занятый
+                        // путь — следующий суффикс, файл не трогаем.
+                        Err(e)
+                            if e.raw_os_error() == Some(libc::EADDRINUSE)
+                                || e.raw_os_error() == Some(libc::EEXIST) =>
+                        {
+                            last_err = Some(e);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
             }
-            Err(io::Error::other(
-                "не удалось подобрать имя доменного сокета",
-            ))
+            Err(last_err
+                .unwrap_or_else(|| io::Error::other("не удалось подобрать имя доменного сокета")))
         }
 
         pub fn name(&self) -> &str {
@@ -1337,7 +1385,7 @@ mod imp {
         }
 
         /// Дождаться клиента с таймаутом и вернуть его конец канала.
-        pub fn accept(self, timeout: Duration) -> io::Result<PipeEnd> {
+        pub fn accept(mut self, timeout: Duration) -> io::Result<PipeEnd> {
             use std::os::fd::AsRawFd;
             let fd = self.listener.as_raw_fd();
             let deadline = Instant::now() + timeout;
@@ -1390,6 +1438,11 @@ mod imp {
                 }
                 Err(e) => return Err(e),
             };
+            // R22: listener закрывается обычным Drop; сокет-файл переходит
+            // PipeEnd (имя забирается ДО drop — Drop сервера его не удалит).
+            // mem::forget здесь НЕДОПУСТИМ: он удерживал UnixListener (fd)
+            // открытым до конца процесса — по одному fd на каждого child.
+            let name = std::mem::take(&mut self.name);
             let end = PipeEnd {
                 stream,
                 peer_pid_cache: Mutex::new(pid),
@@ -1397,11 +1450,57 @@ mod imp {
                 write_lock: Mutex::new(()),
                 state: AtomicU8::new(ST_OPEN),
                 write_timeout_ms: std::sync::atomic::AtomicU64::new(0),
-                server_sock_path: Some(self.name.clone()),
+                server_sock_path: Some(name),
             };
-            std::mem::forget(self); // владение сокет-файлом перешло к PipeEnd
+            drop(self);
             Ok(end)
         }
+    }
+
+    /// Каталоги-кандидаты для доменного сокета: системный temp и (при
+    /// слишком длинном пути) короткий /tmp.
+    fn socket_dirs() -> Vec<std::path::PathBuf> {
+        let mut dirs = vec![std::env::temp_dir()];
+        let short = std::path::PathBuf::from("/tmp");
+        if dirs[0] != short {
+            dirs.push(short);
+        }
+        dirs
+    }
+
+    /// Удалить ТОЛЬКО собственные осевшие сокет-файлы (`pockettts-*-<pid>-*`,
+    /// старше `max_age`): чужие процессы/имена не трогаются. Возвращает
+    /// число удалённых файлов. Никаких connect-проб — они занимали бы
+    /// accept-слоты живых серверов.
+    pub(crate) fn cleanup_stale_own(dir: &std::path::Path, pid: u32, max_age: Duration) -> usize {
+        let marker = format!("-{pid}-");
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let now = std::time::SystemTime::now();
+        let mut removed = 0;
+        for entry in read.filter_map(|e| e.ok()) {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if !file_name.starts_with("pockettts-")
+                || !file_name.ends_with(".sock")
+                || !file_name.contains(&marker)
+            {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| {
+                    now.duration_since(t)
+                        .map(|age| age > max_age)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if stale && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub fn connect(name: &str, timeout: Duration) -> io::Result<PipeEnd> {
@@ -1463,8 +1562,142 @@ pub mod wire {
 /// мьютекс сокета, и send_cmd(Cmd::Init) намертво зависал.
 #[cfg(all(test, not(windows)))]
 mod tests {
+    use super::imp::{cleanup_stale_own, SUN_PATH_CAP};
     use super::*;
     use std::sync::Arc;
+
+    /// Счётчик открытых дескрипторов процесса (macOS/Linux /dev/fd).
+    fn open_fd_count() -> usize {
+        std::fs::read_dir("/dev/fd")
+            .map(|it| it.filter_map(|e| e.ok()).count())
+            .unwrap_or(0)
+    }
+
+    /// R22 RED/GREEN: до фикса `accept` делал `mem::forget(PipeServer)` —
+    /// UnixListener (fd) оставался открытым до конца процесса. Проба
+    /// выполняется в ОТДЕЛЬНОМ процессе: счётчик /dev/fd не зависит от
+    /// параллельных тестов lib-бинаря.
+    #[test]
+    fn accept_cycles_do_not_leak_fds() {
+        let exe = std::env::current_exe().expect("тестовый бинарь");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "ipc::tests::fd_cycle_probe",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("SHTORM_IPC_FD_PROBE", "1")
+            .output()
+            .expect("запустить пробу fd в дочернем процессе");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "проба fd упала: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value = |key: &str| -> String {
+            stdout
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap_or_else(|| panic!("нет {key} в выводе пробы: {stdout}"))
+                .trim()
+                .to_string()
+        };
+        let delta: i64 = value("FD_DELTA=").parse().expect("FD_DELTA числом");
+        assert_eq!(delta, 0, "утечка fd на циклах accept: {stdout}");
+        assert_eq!(value("LEFTOVER="), "0", "осевшие сокет-файлы: {stdout}");
+    }
+
+    /// Тело пробы (в обычном прогоне — no-op).
+    #[test]
+    fn fd_cycle_probe() {
+        if std::env::var_os("SHTORM_IPC_FD_PROBE").is_none() {
+            return;
+        }
+        let before = open_fd_count();
+        let mut leftover = 0usize;
+        for i in 0..12 {
+            let srv = PipeServer::create_unique(&format!("fd{i}")).expect("сервер");
+            let name = srv.name().to_string();
+            let name2 = name.clone();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let client = std::thread::spawn(move || {
+                let c = connect(&name2, Duration::from_secs(5)).expect("клиент");
+                let _ = rx.recv();
+                drop(c);
+            });
+            let end = srv.accept(Duration::from_secs(5)).expect("accept");
+            tx.send(()).unwrap();
+            client.join().unwrap();
+            drop(end);
+            if std::path::Path::new(&name).exists() {
+                leftover += 1;
+            }
+        }
+        let after = open_fd_count();
+        println!("FD_BEFORE={before}");
+        println!("FD_AFTER={after}");
+        println!("FD_DELTA={}", after as i64 - before as i64);
+        println!("LEFTOVER={leftover}");
+    }
+
+    /// R19: слишком длинный путь каталога (не влезает в sun_path) не
+    /// роняет спавн — имя подбирается в коротком /tmp; имена уникальны
+    /// (pid+время), поэтому живые серверы не переиспользуют чужой путь.
+    #[test]
+    fn socket_path_length_and_unique_names() {
+        // Каталог заведомо длиннее sun_path.
+        let long_dir = std::path::PathBuf::from("/tmp").join("x".repeat(SUN_PATH_CAP + 40));
+        let dirs = vec![long_dir, std::path::PathBuf::from("/tmp")];
+        let a = PipeServer::create_in_dirs(&dirs, "sun", 0).expect("короткое имя в /tmp");
+        assert!(
+            a.name().starts_with("/tmp/"),
+            "выбран короткий каталог: {}",
+            a.name()
+        );
+        assert!(a.name().len() < SUN_PATH_CAP);
+        let b = PipeServer::create_in_dirs(&dirs, "sun", 0).expect("второе имя");
+        assert_ne!(a.name(), b.name(), "имена серверов уникальны (pid+время)");
+        let name = a.name().to_string();
+        drop(a);
+        assert!(!std::path::Path::new(&name).exists(), "Drop удалил файл");
+    }
+
+    /// R19: очистка — ТОЛЬКО свои (`-<pid>-`) и ТОЛЬКО осевшие (старше
+    /// max_age); чужие и свежие файлы не трогаются. Никаких connect-проб.
+    #[test]
+    fn stale_cleanup_only_own_old_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pockettts_cleanup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let mk = |name: &str, mtime: Option<std::time::SystemTime>| {
+            let p = dir.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            if let Some(t) = mtime {
+                f.set_modified(t).unwrap();
+            }
+            p
+        };
+        let own_old = mk(&format!("pockettts-x-{pid}-1-0.sock"), Some(old));
+        let own_fresh = mk(&format!("pockettts-x-{pid}-2-0.sock"), None);
+        let foreign_old = mk("pockettts-x-999999-1-0.sock", Some(old));
+        let unrelated = mk(&format!("other-{pid}.sock"), Some(old));
+        let removed = cleanup_stale_own(&dir, pid, Duration::from_secs(300));
+        assert_eq!(removed, 1, "удалён только свой осевший файл");
+        assert!(!own_old.exists(), "свой старый удалён");
+        assert!(own_fresh.exists(), "свой свежий (живой) не тронут");
+        assert!(foreign_old.exists(), "чужой PID не тронут");
+        assert!(unrelated.exists(), "постороннее имя не тронуто");
+    }
 
     #[test]
     fn concurrent_blocking_read_does_not_block_send() {

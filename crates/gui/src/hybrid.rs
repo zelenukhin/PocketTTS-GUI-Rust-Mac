@@ -69,6 +69,11 @@ use shtorm_engine::POCKET_RATE;
 /// Таймаут подключения дочернего процесса к каналу (нормально — доли
 /// секунды; запас на холодный старт exe).
 pub const CHILD_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Протокольный предел воркеров в кадре Init — единый источник в
+/// `hwlimits` (R11): та же константа ограничивает GUI-диапазоны/клампы,
+/// поэтому дочерний процесс принимает всё, что обещает интерфейс.
+/// Не аппаратный лимит: W дополнительно ограничен ядрами (W ≤ floor(N/P)).
+pub use crate::hwlimits::MAX_IPC_WORKERS;
 /// Ожидание ПОСЛЕ Shutdown, прежде чем принудительно завершить СВОЙ
 /// дочерний процесс (Pocket освобождается не мгновенно).
 pub const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -111,6 +116,17 @@ pub struct TestFaults {
     /// процесс продолжает работу остальными воркерами (частичная готовность).
     #[serde(default)]
     pub fail_workers: Vec<usize>,
+    /// fake-режим: воркер даёт ошибку движка на СВОЁМ ПЕРВОМ чанке —
+    /// терминальный путь «ChunkFailed + WorkerError + Stopped» БЕЗ гибели
+    /// процесса (R21: диспетчер обязан различать воркер и процесс; индекс
+    /// чанка недетерминирован — привязка к воркеру, а не к номеру).
+    #[serde(default)]
+    pub fail_first_chunk_workers: Vec<usize>,
+    /// fake-режим: процесс завершает СЕБЯ SIGKILL сразу после обработки
+    /// первого выданного ему чанка (детерминированная гибель среди файла;
+    /// внешний killer по сохранённому PID не нужен — R24).
+    #[serde(default)]
+    pub suicide_after_first_chunk: bool,
 }
 
 /// Команды диспетчера дочернему процессу.
@@ -420,8 +436,11 @@ fn worker_main_impl(pipe_name: &str) -> Result<i32> {
         Ok(other) => bail!("первой командой обязан быть init, получено {other:?}"),
         Err(_) => bail!("канал закрыт до init"),
     };
+    // G6.8: нижняя граница обязательна, верхняя — только защита от
+    // повреждённого кадра Init (не аппаратный лимит: диспетчер уже
+    // ограничил W реальными ядрами, потолок 2 воркеров/8 неактуален).
     anyhow::ensure!(
-        (1..=8).contains(&workers),
+        (1..=MAX_IPC_WORKERS).contains(&workers),
         "некорректное число воркеров {workers}"
     );
     // тестовый сценарий «процесс убит во время инициализации»: даём
@@ -711,6 +730,9 @@ fn worker_loop(
     };
 
     let _ = ev_tx.send(Ev::Ready { worker: wid });
+    // R21: сколько чанков этот воркер уже обработал (для внедрения ошибки
+    // на первом чанке конкретного воркера — индекс назначается динамически).
+    let mut processed_chunks = 0u64;
     while let Ok(cmd) = cmds.recv() {
         // G6.7: чанк-конвейер — чанк на постоянном Pocket, PCM бинарным
         // кадром; сбой движка отравляет Pocket (не переиспользуется)
@@ -724,12 +746,25 @@ fn worker_loop(
                 });
                 continue;
             }
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                process_chunk(shared, &slot, &task, shared.is_none())
-            }));
+            // R21: управляемое внедрение ошибки КОНКРЕТНОГО воркера —
+            // терминальный путь движка (ChunkFailed + WorkerError + Stopped)
+            // без гибели процесса. Только при явно заданном поле теста.
+            let injected_error =
+                processed_chunks == 0 && test.fail_first_chunk_workers.contains(&wid);
+            let run = if injected_error {
+                Ok(Err(anyhow!(
+                    "тестовое внедрение: ошибка движка на чанке {}",
+                    task.index + 1
+                )))
+            } else {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    process_chunk(shared, &slot, &task, shared.is_none())
+                }))
+            };
             match run {
                 Ok(Ok(audio)) => {
                     let samples = audio.speech.len() as u32;
+                    processed_chunks += 1;
                     let _ = ev_tx.send(Ev::ChunkDone {
                         worker: wid,
                         pos: task.pos,
@@ -740,6 +775,16 @@ fn worker_loop(
                         repeat_note: audio.repeat_note.clone(),
                         pcm: Some(pcm_to_frame(&audio.speech)),
                     });
+                    // R24: самозавершение процесса после РЕАЛЬНО обработанного
+                    // чанка — детерминированная гибель среди файла, без
+                    // внешнего kill(pid) и риска переиспользованного PID.
+                    if test.suicide_after_first_chunk {
+                        #[cfg(unix)]
+                        unsafe {
+                            libc::kill(libc::getpid(), libc::SIGKILL);
+                        }
+                        std::process::exit(70);
+                    }
                 }
                 Ok(Err(e)) => {
                     let _ = ev_tx.send(Ev::ChunkFailed {
@@ -1588,8 +1633,13 @@ pub struct HybridOutcome {
     pub workers_ready: usize,
     /// Сколько дочерних процессов реально запустилось и работало.
     pub children_spawned: usize,
-    /// G6.2.1: код завершения каждого процесса (None — не запускался).
+    /// G6.2.1: код завершения каждого процесса (None — не запускался ИЛИ
+    /// завершён сигналом: `ExitStatus::code()` для сигнала None).
     pub child_exit_codes: Vec<Option<i32>>,
+    /// R27: сколько СВОИХ процессов фактически дождались (`try_wait`/`wait`
+    /// вернули статус). `== children_spawned` — осиротевших нет; это
+    /// сильнее, чем kill(pid,0) или отсутствие кода (сигнал → code None).
+    pub children_reaped: usize,
 }
 
 /// Действие state machine, выполняемое драйвером (IO у драйвера, решения —
@@ -2519,12 +2569,22 @@ pub fn run_hybrid(d: &HybridDriver) -> Result<HybridOutcome> {
         }
     }
 
+    let children_spawned = procs_map.iter().filter(|p| p.is_some()).count();
+    // R27: фактический reap (статус получен) — try_wait после wait() отдаёт
+    // закэшированный статус; для сигнала code() = None, но процесс дождались.
+    let mut children_reaped = 0usize;
+    for p in procs_map.iter_mut().flatten() {
+        if matches!(p.child.try_wait(), Ok(Some(_))) {
+            children_reaped += 1;
+        }
+    }
     Ok(HybridOutcome {
         reports: dispatch.slots.into_iter().map(|s| s.report).collect(),
         pocket_loads: dispatch.pocket_loads,
         workers_ready: dispatch.workers_ready,
-        children_spawned: procs_map.iter().filter(|p| p.is_some()).count(),
+        children_spawned,
         child_exit_codes: exit_codes,
+        children_reaped,
     })
 }
 
@@ -3637,13 +3697,32 @@ mod tests {
         timed_out
     }
 
+    /// R27: на macOS/Linux `kill(pid, 0)` — реальная проверка существования
+    /// процесса (EPERM = существует, но чужой). Windows `tasklist` — как
+    /// раньше. Дополнительно драйверы проверяют ФАКТ reap через
+    /// `child_exit_codes` (Some у каждого своего `Child`): kill(0) сам по
+    /// себе не доказывает отсутствие осиротевших.
     fn process_alive(pid: u32) -> bool {
-        match std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
+        if pid == 0 {
+            return false;
+        }
+        #[cfg(windows)]
         {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()),
-            Err(_) => false,
+            match std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+            {
+                Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()),
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if rc == 0 {
+                return true;
+            }
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         }
     }
 
@@ -4510,7 +4589,13 @@ mod tests {
                 );
             }
         }
-        // живых дочерних PID не осталось
+        // R27: сначала ФАКТ reap собственных Child (статус завершения
+        // получен драйвером), затем — отсутствие живых PID (kill(0)).
+        assert_eq!(
+            outcome.children_reaped, outcome.children_spawned,
+            "каждый дочерний процесс дождались (reap): exit_codes={:?}",
+            outcome.child_exit_codes
+        );
         let alive: Vec<u32> = pids
             .lock()
             .unwrap()

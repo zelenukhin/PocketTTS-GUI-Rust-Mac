@@ -53,3 +53,7 @@ windows-sys = { version = "0.59", features = [
 [target.'cfg(not(windows))'.dependencies]
 # Unix-доменные сокеты ipc.rs: poll/shutdown/setsockopt/LOCAL_PEERCRED
 libc = "0.2"
+
+[dev-dependencies]
+# R18: настоящий SHA-256 в отчётах real-тестов (без production-зависимости).
+sha2 = "0.10"
