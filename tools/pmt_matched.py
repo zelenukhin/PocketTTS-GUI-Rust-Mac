@@ -40,6 +40,17 @@ def cfg_str(cfg):
     return "P%dW%dC%dT%d" % cfg
 
 
+def rep_of(row):
+    """Номер matched-блока: в новых TSV — repeat, в G610 — replicate."""
+    v = row.get("repeat")
+    if v in ("", None):
+        v = row.get("replicate")
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
 def throughput(row):
     wall = f(row, "wall_s")
     return f(row, "audio_s") / wall if wall > 0 else 0.0
@@ -79,7 +90,7 @@ def main():
     for r in invalid:
         print(f"  невалидно: cohort={r.get('cohort')} "
               f"{r.get('P')},{r.get('W')},{r.get('C')},{r.get('T')} "
-              f"r{r.get('repeat')} status={r.get('status')} "
+              f"r{r.get('repeat') or r.get('replicate')} status={r.get('status')} "
               f"reason={r.get('invalid_reason')}")
 
     cohorts = {}
@@ -141,17 +152,17 @@ def main():
         if ref is not None and ref in groups and len(groups) > 1:
             print(f"\n--- парно к {cfg_str(ref)} внутри {cohort} "
                   f"(Δthroughput, %) ---")
-            ref_by_rep = {int(r["repeat"]): r for r in groups[ref]}
+            ref_by_rep = {rep_of(r): r for r in groups[ref]}
             for cfg in sorted(groups):
                 if cfg == ref:
                     continue
                 deltas = []
-                for rep in sorted(int(r["repeat"]) for r in groups[cfg]):
+                for rep in sorted(rep_of(r) for r in groups[cfg]):
                     r1 = ref_by_rep.get(rep)
                     if r1 is None:
                         continue
                     r2 = next(x for x in groups[cfg]
-                              if int(x["repeat"]) == rep)
+                              if rep_of(x) == rep)
                     t1, t2 = throughput(r1), throughput(r2)
                     d = (t2 / t1 - 1.0) * 100.0 if t1 > 0 else 0.0
                     deltas.append(d)

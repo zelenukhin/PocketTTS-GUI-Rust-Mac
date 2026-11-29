@@ -10,16 +10,37 @@
 опциональный эксперимент через env.
 
 **Где.** `/Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac`; `master` = merge
-PR №3 (`2762b5f`), RAM ADVISORY HOTFIX слит. Текущая работа — **PR №4**
-(`release/v1.2.1-preparation`, этап 18 ниже): выпуск **v1.2.1**
-(версия/доки → smoke упаковки → merge → финальный DMG из master → приёмка
-→ тег/release). Разрешение владельца на merge и публикацию получено;
-итоговые факты — в комментарии PR №4 (после тега коммитов не делаем).
-Untracked-артефакты (в Git не добавлять): `.zcode/`, `logs/`,
-`out/parallel_bench/`, `out/repeat_*_log.txt`, `out/smoke_g68_*.wav`,
-`research/apple_acceleration/logs/`, `dist/`, `deps/ffmpeg-prebuilt|ffmpeg-build|AppIcon.*`.
+PR №4 (`6dc0450`, v1.2.1 опубликован). Текущая работа — **PR №5**
+(`feature/productive-max-throughput`, этап 19 ниже):
+«Производительный» = максимум измеренной throughput, порог ≥10% отменён.
+До внешней приёмки PR не сливается, master/tag v1.2.1 не меняются,
+DMG/релиз не создаются. Untracked-артефакты (в Git не добавлять):
+`.zcode/`, `logs/`, `out/` (кроме `docs/PMT_MATCHED.tsv`),
+`research/apple_acceleration/logs/`, `dist/`,
+`deps/ffmpeg-prebuilt|ffmpeg-build|AppIcon.*`.
 
-**Состояние (2026-11-29, v1.2.1 — релиз готовится).** PR №3 принят и слит
+**Состояние (2026-11-29, PR №5 — Productive max throughput, READY).**
+Ветка `feature/productive-max-throughput` от master `6dc0450`; ТЗ —
+`docs/tasks/PRODUCTIVE_MAX_THROUGHPUT.md`. Смысл «Производительного»
+изменён: максимум медианной throughput длительного синтеза, небольшой
+выигрыш достаточен; RAM/TTFC не отклоняют более быстрый валидный
+вариант; RAM — по-прежнему только предупреждение. «Оптимальный» не
+менялся. Измеренные цели N=8 (M1): Fast FP32 **P1W4C4T2**, Fast INT8
+**P1W4C4T4**, Slow FP32 **P1W4C4T2**, Slow INT8 **P1W4C4T2**; Custom =
+Optimal. N≠8 — пропорциональная экстраполяция W/T ∝ N с потолками
+W≤4/T≤4 (`docs/PRODUCTIVE_MAX_THROUGHPUT.md`, `docs/PMT_MATCHED.tsv`).
+Ключевые медианы: Fast FP32 W4/T2 4.956 vs 3.940 (+18.0%, 3/3 в
+discovery; подтверждение +6.9%), Fast INT8 W4/T4 10.217 vs 7.194
+(+28.5%, 3/3), Slow FP32 W4/T2 3.614 vs 2.761 (+30.9%, 3/3), Slow INT8
+W4/T2 6.696 vs 5.247 (+32.7%, 3/3). W3/T3 и W4/T4 Fast FP32, W3/T4
+Slow FP32 — в пределах шума (зафиксированы в отчёте). Тесты 382/0/24
+(debug+release), fmt/clippy чисты; реальные single/batch четырёх целей
+Completed, single=batch, Fast FP32 T=2 SHA `bb2991fa…` (паритет),
+отмена/reap/повтор, CLI W4/T2 и W4/T4 детерминированы; P1↔P>1 parity
+INT8/FP32 7/7. PR №5 не слит; отчёт и `PRODUCTIVE MAX THROUGHPUT READY`
+— в PR.
+
+**Историческое состояние (v1.2.1, PR №4 — опубликован).** PR №3 принят и слит
 (2762b5f); регрессия v1.2 исправлена в master. Регрессия
 v1.2: жёсткий RAM-допуск по эвристической оценке отказывал даже одному
 Pocket FP32 при обычной фоновой нагрузке (оценка 1140–2900 МиБ против
@@ -384,6 +405,31 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     релиз v1.2 по распоряжению владельца удаляется ПОСЛЕ успешной
     публикации v1.2.1 (тег v1.2 сохраняется). Итог — комментарий PR №4.
 
+19. **PRODUCTIVE MAX THROUGHPUT (2026-11-29, PR №5) — READY к внешней
+    приёмке.** ТЗ — `docs/tasks/PRODUCTIVE_MAX_THROUGHPUT.md`. Политика:
+    «Производительный» = максимум измеренной медианной throughput
+    длительного синтеза; порог ≥10% отменён; RAM/TTFC не отклоняют более
+    быстрый валидный вариант; близкие медианы → проще/провереннее;
+    «Оптимальный» не менялся; RAM — только предупреждение. Измерения:
+    pre-run swap-gate переведён на рост от базовой линии серии (как у
+    монитора; абсолютный порог — fallback), потому что на стенде swap был
+    занят прежними сессиями (~3.9 ГиБ, pressure normal, без роста).
+    Адресные серии (long 124 чанка, matched 3 блока): Fast FP32 discovery
+    (6 конфигураций, 18/18) + независимое подтверждение (12/12), Fast INT8
+    (15/15), Slow FP32 screening+финалисты (6+9), Slow INT8
+    screening+финалисты (5+9), memory-серия (footprint). Итоговые цели
+    N=8: Fast FP32 W4/T2, Fast INT8 W4/T4, Slow FP32 W4/T2, Slow INT8
+    W4/T2; Custom=Optimal; N≠8 — W/T ∝ N с потолками W≤4/T≤4.
+    Реализация: единая `select_preset` + константы, GUI-подпись
+    «Приоритет скорости, может требовать больше памяти». Тесты 382/0/24
+    debug+release, fmt/clippy чисты; реальные single/batch всех четырёх
+    целей Completed + single=batch, Fast FP32 T=2 SHA `bb2991fa…`
+    (синтез не менялся), Fast INT8 T=4 `1ee4c169…`, отмена/reap/повтор,
+    CLI W4/T2 и W4/T4 детерминированы, parity P1↔P>1 INT8/FP32 7/7.
+    Отчёт — `docs/PRODUCTIVE_MAX_THROUGHPUT.md`, компактные matched-данные
+    — `docs/PMT_MATCHED.tsv`. PR №5 не слит, master/tag v1.2.1 не
+    менялись, DMG/релиз не создавались; итог — комментарий PR №5.
+
 ## Исследование CoreML/MLX (B1–B5) — завершено 2026-11-15
 
 Полный отчёт: `research/apple_acceleration/RESULTS.md` (скрипты — там же;
@@ -460,7 +506,7 @@ round-trip неизвестных ключей); CLI `synthesize` с парит�
 
 ```bash
 cargo build --release          # GUI: target/release/PocketTTS-GUI-Rust
-cargo test                     # 381 passed / 0 failed / 22 ignored
+cargo test                     # 382 passed / 0 failed / 24 ignored
 cargo clippy --all-targets     # 0 предупреждений — норма проекта
 export ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib"
 printf 'Съешь же ещё этих мягких французских булок, да выпей чаю. Синтез речи работает.' > /tmp/pockettts_smoke.txt
