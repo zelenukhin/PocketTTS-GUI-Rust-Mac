@@ -279,6 +279,18 @@ impl ParallelProfile {
     }
 }
 
+/// RAM ADVISORY HOTFIX (PR №3): цель профиля «Производительный» для
+/// Fast FP32 на измеренном N=8 — (W, T). До повторного исследования (G6.10)
+/// совпадал с Optimal только потому, что 3P/4P не проходили жёсткий RAM-допуск
+/// по эвристической оценке (SKIP_RAM), а не из-за доказанного отсутствия
+/// выигрыша. Значение пересмотрено matched-сериями при обычной фоновой
+/// нагрузке (без искусственных ограничений) — docs/RAM_ADVISORY_HOTFIX.md.
+pub(crate) const FAST_FP32_N8_PRODUCTIVE: (u32, u32) = (2, 2);
+/// Краткое объяснение цели для диагностики профиля в GUI.
+pub(crate) const FAST_FP32_N8_PRODUCTIVE_NOTE: &str =
+    "Fast FP32 N=8: Productive=Optimal (W2/T2) — 3P/4P matched-серии при обычной \
+     фоновой нагрузке не дали устойчивого выигрыша ≥10%";
+
 /// G6.6/G6.7: единая модель параллельной обработки.
 ///
 /// Определения (ТЗ G6.7):
@@ -327,9 +339,9 @@ impl Default for ParallelSettings {
 /// `1 ≤ P ≤ N`, `1 ≤ W ≤ floor(N/P)`, `1 ≤ C ≤ P×W`, `1 ≤ T ≤ 16`,
 /// где N — логические ядра CPU (`available_parallelism`, без таблиц
 /// процессоров — новые поколения Apple Silicon поддерживаются
-/// автоматически). Фиксированные потолки (P≤2, W≤2, P×W≤4) сняты;
-/// RAM-допуск (оценка + резерв) — `hwlimits::ram_admission`, проверяется
-/// в GUI предупреждением и повторно перед запуском задания.
+/// автоматически). Фиксированные потолки (P≤2, W≤2, P×W≤4) сняты; оценка
+/// RAM (`hwlimits::assess_ram`) — только предупреждение в GUI и журнале
+/// запуска, не условие запуска (RAM ADVISORY HOTFIX).
 impl ParallelSettings {
     pub fn total_pockets(&self) -> u32 {
         self.processes.saturating_mul(self.workers_per_process)
@@ -396,13 +408,19 @@ impl ParallelSettings {
         )
     }
 
-    /// G6.10: единая ЧИСТАЯ функция выбора автоматического профиля.
-    /// Входы — намерение пользователя (`Optimal`/`Productive`), модель
-    /// (Fast/Slow и точность) и реальные caps (N, RAM). P>1 автоматические
+    /// G6.10 / RAM ADVISORY HOTFIX (PR №3): единая ЧИСТАЯ функция выбора
+    /// автоматического профиля.
+    ///
+    /// Цель определяется ТОЛЬКО процессором (N), моделью и точностью — от
+    /// мгновенной оценки доступной RAM она НЕ зависит: при каждом явном
+    /// клике, на first-run и при смене модели (не Custom) применяются целевые
+    /// CPU-valid значения. Предупреждение о RAM — отдельный механизм
+    /// (`hwlimits::assess_ram`), он никогда не урезает профиль и не
+    /// пересчитывается между кадрами/во время задания. P>1 автоматические
     /// профили не выбирают: контролируемые matched-серии M1 не показали
     /// устойчивого преимущества IPC-топологий; ручной режим P>1 не ограничен.
     ///
-    /// Целевые значения (до RAM-ограничения):
+    /// Целевые значения:
     /// - Optimal: W = clamp(floor(N/4), 1, 4), C=W;
     ///   Fast FP32 — T2 на измеренном N=8, иначе T=clamp(N,1,4);
     ///   Fast INT8 — T=clamp(N,1,3); Slow/Custom — T=clamp(N,1,4);
@@ -411,18 +429,16 @@ impl ParallelSettings {
     ///
     /// Измеренные исключения N=8 (M1, 16 ГиБ): Fast INT8 Productive —
     /// W4/T2 (+14% throughput, RTF −12.3%, 3/3 блока); Fast FP32 Productive =
-    /// Optimal (3P/4P не допускались, ≥10% нет); Slow FP32/Custom —
-    /// W1/T4 (2P/T4 throughput +9.5% <10% при худших TTFC/RAM), Slow INT8 — W2/T4
-    /// (+35% против 1P/T4); для Slow Productive=Optimal. Для остальных N —
-    /// общие формулы, явная экстраполяция, не обещание оптимальности.
+    /// Optimal — см. `FAST_FP32_N8_PRODUCTIVE_NOTE`; Slow FP32/Custom —
+    /// W1/T4 (2P/T4 throughput +9.5% <10% при худших TTFC/RAM), Slow INT8 —
+    /// W2/T4 (+35% против 1P/T4); для Slow Productive=Optimal. Для остальных
+    /// N — общие формулы, явная экстраполяция, не обещание оптимальности.
     ///
-    /// W дополнительно ограничивается RAM (`available - RAM_RESERVE_MB`):
-    /// target остаётся целью, `settings` — эффективной конфигурацией.
-    /// Если целевой Productive урезан по RAM/CPU, эффективной становится
-    /// конфигурация Optimal (с его T): промежуточный W/T не подтверждён
-    /// matched-данными; profile остаётся Productive, target виден в
-    /// диагностике. Если даже 1 Pocket не помещается, `available=false`;
-    /// профиль не объявляется доступным (запуск всё равно проверит RAM).
+    /// Единственное ограничение цели — жёсткий CPU-предел
+    /// W ≤ floor(N/P) (`max_workers_per_process(1)`). Если им урезан целевой
+    /// Productive, применяется конфигурация Optimal (промежуточный W/T не
+    /// подтверждён matched-данными), а намерение Productive сохраняется в
+    /// `profile` и `target`.
     pub fn select_preset(
         profile: ParallelProfile,
         model: ModelChoice,
@@ -432,7 +448,6 @@ impl ParallelSettings {
             return None;
         }
         let n = caps.logical_cpus.max(1);
-        let precision = model.precision();
         let fast = matches!(model, ModelChoice::Fast | ModelChoice::FastInt8);
         let w_opt = (n / 4).clamp(1, 4);
         let w_prod = w_opt.max((n / 2).clamp(1, 4));
@@ -441,8 +456,8 @@ impl ParallelSettings {
         let slow_int8 = matches!(model, ModelChoice::SlowInt8);
         // G6.10 matched N=8:
         // - Fast FP32: T2 при 2P равен T4 по throughput (0.3679/0.3676),
-        //   но TTFC 5.94/8.07 c и CPU ниже; 1P-фолбэк T2 уступает T4 4.6%
-        //   (<10%). Для N!=8 — T=clamp(N,1,4).
+        //   но TTFC 5.94/8.07 c и CPU ниже; 1P T2 уступает T4 4.6% (<10%).
+        //   Для N!=8 — T=clamp(N,1,4).
         // - Fast INT8: T3 (1P +13.5%, 2P ≈T4 при меньшем CPU).
         // - Slow/Custom: T4.
         let t_cap = if fast_int8 { 3 } else { 4 };
@@ -485,12 +500,11 @@ impl ParallelSettings {
                 (slow_w, t_opt)
             }
             ParallelProfile::Productive if n == 8 && fast_fp32 => {
-                reasons.push(
-                    "Fast FP32 N=8: 3P/4P не допускались, ≥10% нет; \
-                     Productive=Optimal"
-                        .to_string(),
-                );
-                (w_opt, t_opt)
+                reasons.push(FAST_FP32_N8_PRODUCTIVE_NOTE.to_string());
+                if FAST_FP32_N8_PRODUCTIVE == (w_opt, t_opt) {
+                    reasons.push("цель совпадает с Optimal".to_string());
+                }
+                FAST_FP32_N8_PRODUCTIVE
             }
             ParallelProfile::Productive => {
                 let w = w_prod;
@@ -510,63 +524,27 @@ impl ParallelSettings {
             ParallelProfile::Custom => unreachable!("Custom обработан выше"),
         };
 
+        // Жёсткий CPU-предел — единственное ограничение цели (RAM не влияет).
         let cpu_w = target_w.min(caps.max_workers_per_process(1)).max(1);
-        if cpu_w < target_w {
+        let (settings_w, settings_t) = if cpu_w >= target_w {
+            (target_w, target_t)
+        } else {
             reasons.push(format!("CPU: W ≤ {cpu_w} при N={n}, P=1"));
-        }
-        let per = crate::hwlimits::ram_per_pocket_mb(precision);
-        let available_mb = caps
-            .available_ram_mb
-            .unwrap_or_else(|| caps.conservative_available_mb());
-        let fit = available_mb.saturating_sub(crate::hwlimits::RAM_RESERVE_MB) / per;
-        let effective_w = cpu_w.min(fit.min(u32::MAX as u64) as u32);
-        let available = effective_w >= 1;
-        if fit < cpu_w as u64 {
-            if fit == 0 {
-                reasons.push(format!(
-                    "RAM: даже 1 Pocket не помещается (нужно ≈{} МиБ с резервом, \
-                     оценка доступной {} МиБ)",
-                    per + crate::hwlimits::RAM_RESERVE_MB,
-                    available_mb
-                ));
-            } else {
-                reasons.push(format!(
-                    "RAM: цель {target_w} Pocket, эффективно {effective_w} \
-                     (нужно ≈{} МиБ с резервом, оценка доступной {} МиБ)",
-                    target_w as u64 * per + crate::hwlimits::RAM_RESERVE_MB,
-                    available_mb
-                ));
-            }
-        }
-        let effective_w_raw = effective_w;
-        let mut available = available;
-        let (settings_w, settings_t) =
-            if profile == ParallelProfile::Productive && effective_w_raw < target_w {
-                // D2: промежуточный W/T для Productive не подтверждён matched-
-                // серией. Если целевой Productive не помещается, эффективной
-                // конфигурацией становится Optimal (с его T), а Productive
-                // остаётся намерением и target — в диагностике.
+            if profile == ParallelProfile::Productive {
+                // Промежуточный W/T для Productive не подтверждён matched-серией:
+                // применяется Optimal (с его W/T), намерение сохраняется.
                 let opt = Self::select_preset(ParallelProfile::Optimal, model, caps)
                     .expect("Optimal-профиль всегда существует");
-                let opt_w = opt.settings.workers_per_process;
-                let opt_t = opt.settings.ort_threads;
-                reasons.push(if available {
-                    format!(
-                        "Productive W{target_w}/T{target_t} не помещается целиком \
-                     (effective W{effective_w_raw}); выбран effective Optimal \
-                     W{opt_w}/T{opt_t} — промежуточный вариант не подтверждён"
-                    )
-                } else {
-                    format!(
-                        "Productive W{target_w} не помещается; fallback Optimal \
-                     W{opt_w}/T{opt_t}, профиль недоступен"
-                    )
-                });
-                available = opt.available;
-                (opt_w, opt_t)
+                reasons.push(format!(
+                    "Productive W{target_w}/T{target_t} превышает CPU-предел; применён \
+                     Optimal W{}/T{}",
+                    opt.settings.workers_per_process, opt.settings.ort_threads
+                ));
+                (opt.settings.workers_per_process, opt.settings.ort_threads)
             } else {
-                (if available { effective_w_raw } else { 1 }, target_t)
-            };
+                (cpu_w, target_t)
+            }
+        };
         let target = Self {
             profile,
             processes: 1,
@@ -585,7 +563,6 @@ impl ParallelSettings {
             settings,
             target,
             reasons,
-            available,
         })
     }
 
@@ -611,19 +588,19 @@ impl ParallelSettings {
 }
 
 /// G6.10: результат выбора автоматического профиля. `target` — цель по
-/// CPU-бюджету, `settings` — эффективная конфигурация после RAM-лимита;
-/// `available=false` означает, что даже 1 Pocket не помещается по оценке
-/// RAM (профиль нельзя объявлять доступным).
+/// процессору/модели/точности, `settings` — конфигурация к применению (равна
+/// цели, кроме случая, когда цель Productive превышает жёсткий CPU-предел
+/// W). Оценка RAM на выбор не влияет (RAM ADVISORY HOTFIX): профиль всегда
+/// доступен, предупреждение о памяти — отдельный механизм.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresetSelection {
     pub settings: ParallelSettings,
     pub target: ParallelSettings,
     pub reasons: Vec<String>,
-    pub available: bool,
 }
 
 impl PresetSelection {
-    /// Компактная диагностика target/effective и причин уменьшения.
+    /// Компактная диагностика цели и причин отличия применяемой конфигурации.
     pub fn diagnostics_line(&self) -> String {
         let t = &self.target;
         let e = &self.settings;
@@ -633,18 +610,10 @@ impl PresetSelection {
                 s.processes, s.workers_per_process, s.max_concurrent_chunks, s.ort_threads
             )
         };
-        if !self.available {
-            return format!(
-                "профиль недоступен: цель {} · эффективно {} · {}",
-                tuple(t),
-                tuple(e),
-                self.reasons.join("; ")
-            );
-        }
         let base = if t == e {
-            format!("цель=эффективно: {}", tuple(t))
+            format!("цель: {}", tuple(t))
         } else {
-            format!("цель: {} · эффективно: {}", tuple(t), tuple(e))
+            format!("цель: {} · применено (CPU-предел): {}", tuple(t), tuple(e))
         };
         if self.reasons.is_empty() {
             base
@@ -770,8 +739,8 @@ impl GuiSettings {
     /// Зажим значений в допустимые диапазоны (как Python GUI). Возвращает
     /// true, если параллельная конфигурация была скорректирована под
     /// аппаратные лимиты этого устройства (G6.8: диагностика переноса
-    /// настроек с более мощного компьютера; временное снижение доступной
-    /// RAM значения НЕ уменьшает — RAM проверяется отдельным механизмом).
+    /// настроек с более мощного компьютера; оценка доступной RAM значения
+    /// НЕ уменьшает — память только предупреждается).
     pub fn clamped(&mut self) -> bool {
         self.temperature = self.temperature.clamp(0.05, 1.5);
         self.decode_steps = self.decode_steps.clamp(1, 8);
@@ -811,10 +780,10 @@ impl GuiSettings {
     }
 
     /// G6.10/D2: смена модели/точности при активном авто-профиле применяет
-    /// ЭФФЕКТИВНУЮ конфигурацию (как нажатие кнопки профиля), включая
-    /// Productive-fallback на effective Optimal при нехватке RAM/CPU.
-    /// `Custom` и неизменная модель не трогаются; RAM между кадрами/во
-    /// время job автоматически не пересчитывается. Возвращает true, если
+    /// ЦЕЛЕВУЮ конфигурацию профиля для новой модели/точности (как нажатие
+    /// кнопки профиля; от оценки RAM не зависит — RAM ADVISORY HOTFIX).
+    /// `Custom` и неизменная модель не трогаются; между кадрами/во время job
+    /// ничего автоматически не пересчитывается. Возвращает true, если
     /// конфигурация изменена.
     pub fn apply_model_change_profile(
         &mut self,
@@ -1590,8 +1559,8 @@ mod tests {
         assert_eq!(s2.parallel_extra, s.parallel_extra);
     }
 
-    /// G6.10: единая функция пресетов — цель/эффективно, model/precision,
-    /// RAM boundary/unknown, экстраполяция N и legacy-профиль.
+    /// G6.10: единая функция пресетов — цель, model/precision,
+    /// экстраполяция N и legacy-профиль.
     #[test]
     fn g610_profile_selection_rules() {
         let sixteen = Some(16 * 1024);
@@ -1608,7 +1577,7 @@ mod tests {
             ),
             (1, 2, 2, 2)
         );
-        assert!(opt.available && opt.reasons.is_empty());
+        assert!(opt.reasons.is_empty(), "{:?}", opt.reasons);
         assert_eq!(opt.settings, opt.target);
         // G6.10 matched: Fast INT8 T=3 (T4 медленнее на ≈13.5%).
         let opt_i8 = ParallelSettings::select_preset(
@@ -1673,38 +1642,25 @@ mod tests {
             (1, 1)
         );
 
-        // RAM boundary: FP32 3 ГБ → target W2, effective W1;
-        // INT8 3 ГБ → (3072−1500)/700 = 2, т.е. цель помещается.
-        let tight = crate::hwlimits::HardwareCapabilities::new(8, sixteen, Some(3 * 1024));
-        let opt_fp32 =
-            ParallelSettings::select_preset(ParallelProfile::Optimal, fast, &tight).unwrap();
-        assert_eq!(opt_fp32.target.workers_per_process, 2);
-        assert_eq!(opt_fp32.settings.workers_per_process, 1);
-        assert!(opt_fp32.available);
-        assert!(opt_fp32.reasons.iter().any(|r| r.contains("RAM")));
-        let opt_int8 = ParallelSettings::select_preset(
-            ParallelProfile::Optimal,
-            ModelChoice::FastInt8,
-            &tight,
-        )
-        .unwrap();
-        assert_eq!(opt_int8.settings.workers_per_process, 2);
-        assert!(opt_int8.reasons.is_empty());
-
-        // Даже 1 Pocket не помещается: профиль НЕ доступен, но tuple остаётся
-        // валидным для диагностики/ручного решения.
-        let no_ram = crate::hwlimits::HardwareCapabilities::new(8, sixteen, Some(2000));
-        let impossible =
-            ParallelSettings::select_preset(ParallelProfile::Optimal, fast, &no_ram).unwrap();
-        assert!(!impossible.available);
-        assert_eq!(impossible.settings.workers_per_process, 1);
-        assert!(impossible.diagnostics_line().contains("недоступен"));
-
-        // Неизвестная RAM: консервативный fallback, а не «безгранично».
-        let unknown = crate::hwlimits::HardwareCapabilities::new(8, sixteen, None);
-        let u = ParallelSettings::select_preset(ParallelProfile::Optimal, fast, &unknown).unwrap();
-        assert_eq!(u.settings.workers_per_process, 2);
-        assert!(u.available);
+        // Оценка RAM (низкая, нулевая, неизвестная) НЕ влияет на цель:
+        // эффективная конфигурация всегда равна цели (RAM ADVISORY HOTFIX).
+        for avail in [Some(3 * 1024u64), Some(2381), Some(0), None] {
+            let caps = crate::hwlimits::HardwareCapabilities::new(8, sixteen, avail);
+            for (profile, model, w, t) in [
+                (ParallelProfile::Optimal, fast, 2u32, 2u32),
+                (ParallelProfile::Optimal, ModelChoice::FastInt8, 2, 3),
+                (ParallelProfile::Productive, ModelChoice::FastInt8, 4, 2),
+            ] {
+                let sel = ParallelSettings::select_preset(profile, model, &caps).unwrap();
+                assert_eq!(
+                    (sel.settings.workers_per_process, sel.settings.ort_threads),
+                    (w, t),
+                    "available={avail:?} {profile:?} {model:?}"
+                );
+                assert_eq!(sel.settings, sel.target, "available={avail:?}",);
+                assert!(!sel.diagnostics_line().contains("RAM"));
+            }
+        }
 
         // Slow/Custom N=8: FP32/Custom — измеренный W1/T4, Slow INT8 —
         // W2/T4 (+35% против 1P); Productive=Optimal.
@@ -1828,10 +1784,128 @@ mod tests {
         assert_eq!(manual.legacy_profile_for_tuple(), ParallelProfile::Custom);
     }
 
-    /// G6.10/D1: FirstRun применяет актуальный Optimal один раз; низкая
-    /// RAM даёт effective W1, полностью недоступная — available=false.
+    // ===== RAM ADVISORY HOTFIX (PR №3): профили не зависят от оценки RAM =====
+
+    fn ramh_tuple(s: &ParallelSettings) -> (u32, u32, u32, u32) {
+        (
+            s.processes,
+            s.workers_per_process,
+            s.max_concurrent_chunks,
+            s.ort_threads,
+        )
+    }
+
+    /// §2: цель авто-профиля определяется CPU, моделью и точностью — НЕ
+    /// мгновенной оценкой RAM. Даже при available = 2381 / 2867 / 0 МиБ /
+    /// неизвестно профиль остаётся доступен, а выбор даёт ровно целевые
+    /// значения (Fast FP32 Optimal W2/T2, Fast INT8 Productive W4/T2).
     #[test]
-    fn g610_first_run_profile_and_ram_boundaries() {
+    fn ramh_profile_target_is_independent_of_ram_estimate() {
+        let total = Some(16 * 1024);
+        for avail in [Some(2381u64), Some(2867), Some(0), None] {
+            let caps = crate::hwlimits::HardwareCapabilities::new(8, total, avail);
+            let opt =
+                ParallelSettings::select_preset(ParallelProfile::Optimal, ModelChoice::Fast, &caps)
+                    .unwrap();
+            assert_eq!(
+                ramh_tuple(&opt.settings),
+                (1, 2, 2, 2),
+                "Fast FP32 Optimal, available={avail:?}"
+            );
+            assert_eq!(
+                opt.settings, opt.target,
+                "available={avail:?}: эффективная = цель"
+            );
+            assert_eq!(opt.settings.profile, ParallelProfile::Optimal);
+            let prod_i8 = ParallelSettings::select_preset(
+                ParallelProfile::Productive,
+                ModelChoice::FastInt8,
+                &caps,
+            )
+            .unwrap();
+            assert_eq!(
+                ramh_tuple(&prod_i8.settings),
+                (1, 4, 4, 2),
+                "Fast INT8 Productive, available={avail:?}"
+            );
+            assert_eq!(prod_i8.settings, prod_i8.target);
+            assert_eq!(prod_i8.settings.profile, ParallelProfile::Productive);
+            let opt_i8 = ParallelSettings::select_preset(
+                ParallelProfile::Optimal,
+                ModelChoice::FastInt8,
+                &caps,
+            )
+            .unwrap();
+            assert_eq!(ramh_tuple(&opt_i8.settings), (1, 2, 2, 3));
+            for sel in [&opt, &prod_i8, &opt_i8] {
+                let line = sel.diagnostics_line();
+                for banned in ["недоступен", "не помещается", "RAM:"] {
+                    assert!(
+                        !line.contains(banned),
+                        "available={avail:?}: «{banned}» только по оценке недопустимо: {line}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// §2: first-run и смена модели применяют ЦЕЛЬ (CPU-valid) независимо от
+    /// оценки RAM; сохранённые ручные настройки (Custom) не трогаются.
+    #[test]
+    fn ramh_first_run_and_model_change_apply_target_at_low_ram() {
+        let low = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(2381));
+        // FirstRun, Fast FP32: W2/T2, а не урезанный по оценке W1.
+        let mut s = GuiSettings {
+            model: ModelChoice::Fast,
+            ..Default::default()
+        };
+        let sel = s.initialize_first_run_profile(&low).unwrap();
+        assert_eq!(ramh_tuple(&s.parallel_cpu), (1, 2, 2, 2));
+        assert!(
+            !sel.diagnostics_line().contains("RAM"),
+            "{}",
+            sel.diagnostics_line()
+        );
+        // Смена модели при активном авто-профиле — цель новой модели/точности.
+        let mut s = GuiSettings {
+            model: ModelChoice::FastInt8,
+            parallel_cpu: ParallelSettings {
+                profile: ParallelProfile::Productive,
+                processes: 1,
+                workers_per_process: 2,
+                max_concurrent_chunks: 2,
+                ort_threads: 3,
+            },
+            ..Default::default()
+        };
+        assert!(s.apply_model_change_profile(ModelChoice::Fast, &low));
+        assert_eq!(
+            ramh_tuple(&s.parallel_cpu),
+            (1, 4, 4, 2),
+            "Fast INT8 Productive W4/T2 даже при оценке 2381 МиБ"
+        );
+        assert_eq!(s.parallel_cpu.profile, ParallelProfile::Productive);
+        // Ручная конфигурация (Custom) при смене модели не пересчитывается.
+        let mut custom = GuiSettings {
+            model: ModelChoice::Fast,
+            parallel_cpu: ParallelSettings {
+                profile: ParallelProfile::Custom,
+                processes: 2,
+                workers_per_process: 1,
+                max_concurrent_chunks: 2,
+                ort_threads: 2,
+            },
+            ..Default::default()
+        };
+        custom.model = ModelChoice::SlowInt8;
+        assert!(!custom.apply_model_change_profile(ModelChoice::Fast, &low));
+        assert_eq!(ramh_tuple(&custom.parallel_cpu), (2, 1, 2, 2));
+    }
+
+    /// G6.10/D1 + RAM ADVISORY HOTFIX: FirstRun применяет актуальный Optimal
+    /// один раз; низкая/нулевая/неизвестная оценка RAM цель НЕ урезает.
+    #[test]
+    fn g610_first_run_profile_ignores_ram_estimate() {
         let caps = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(16 * 1024));
         // Дефолтная модель приложения — Slow; её first-run профиль W1/T4.
         let mut default_model = GuiSettings::default();
@@ -1854,87 +1928,61 @@ mod tests {
         let sel = s.initialize_first_run_profile(&caps).expect("Optimal");
         assert_eq!(s.parallel_cpu.profile, ParallelProfile::Optimal);
         assert_eq!(
-            (
-                s.parallel_cpu.processes,
-                s.parallel_cpu.workers_per_process,
-                s.parallel_cpu.max_concurrent_chunks,
-                s.parallel_cpu.ort_threads
-            ),
+            ramh_tuple(&s.parallel_cpu),
             (1, 2, 2, 2),
             "новый Fast FP32 Optimal"
         );
-        assert!(sel.available);
         assert_eq!(sel.target, sel.settings);
+        assert!(sel.reasons.is_empty(), "{:?}", sel.reasons);
         // Slow-модели при first-run используют свои правила.
-        let mut slow = GuiSettings {
-            model: ModelChoice::Slow,
-            ..Default::default()
-        };
-        let sel_slow = slow.initialize_first_run_profile(&caps).unwrap();
-        assert_eq!(
-            (
-                sel_slow.settings.workers_per_process,
-                sel_slow.settings.ort_threads
-            ),
-            (1, 4)
-        );
-        let mut slow_i8 = GuiSettings {
-            model: ModelChoice::SlowInt8,
-            ..Default::default()
-        };
-        let sel_i8 = slow_i8.initialize_first_run_profile(&caps).unwrap();
-        assert_eq!(
-            (
-                sel_i8.settings.workers_per_process,
-                sel_i8.settings.ort_threads
-            ),
-            (2, 4)
-        );
-        // Низкая RAM: W урезан, но 1 Pocket помещается.
-        let low = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(3 * 1024));
-        let mut s_low = GuiSettings {
-            model: ModelChoice::Fast,
-            ..Default::default()
-        };
-        let sel_low = s_low.initialize_first_run_profile(&low).unwrap();
-        assert!(sel_low.available);
-        assert_eq!(sel_low.target.workers_per_process, 2);
-        assert_eq!(sel_low.settings.workers_per_process, 1);
-        assert!(sel_low.diagnostics_line().contains("RAM"));
-        // Даже 1 Pocket не помещается — не заявлять профиль доступным.
-        let no = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(2000));
-        let mut s_no = GuiSettings::default();
-        let sel_no = s_no.initialize_first_run_profile(&no).unwrap();
-        assert!(!sel_no.available);
-        assert!(sel_no.diagnostics_line().contains("недоступен"));
+        for (model, w) in [(ModelChoice::Slow, 1u32), (ModelChoice::SlowInt8, 2)] {
+            let mut slow = GuiSettings {
+                model,
+                ..Default::default()
+            };
+            let sel_slow = slow.initialize_first_run_profile(&caps).unwrap();
+            assert_eq!(
+                (
+                    sel_slow.settings.workers_per_process,
+                    sel_slow.settings.ort_threads
+                ),
+                (w, 4),
+                "{model:?}"
+            );
+        }
+        // Низкая (2381 МиБ — жалоба v1.2) и нулевая оценка RAM: та же цель.
+        for avail in [Some(2381u64), Some(0), None] {
+            let low = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), avail);
+            let mut s_low = GuiSettings {
+                model: ModelChoice::Fast,
+                ..Default::default()
+            };
+            let sel_low = s_low.initialize_first_run_profile(&low).unwrap();
+            assert_eq!(
+                ramh_tuple(&s_low.parallel_cpu),
+                (1, 2, 2, 2),
+                "available={avail:?}: first-run не урезается по оценке RAM"
+            );
+            assert_eq!(sel_low.target, sel_low.settings);
+            assert!(!sel_low.diagnostics_line().contains("RAM"), "{avail:?}");
+        }
     }
 
-    /// G6.10/D2: при RAM/CPU-урезании Productive эффективной становится
-    /// конфигурация Optimal (её W/T); target Productive сохраняется.
+    /// G6.10/D2 + RAM ADVISORY HOTFIX: цель Productive не зависит от оценки
+    /// RAM — при любой доступной памяти применяется целевая конфигурация
+    /// (Fast INT8 N=8: W4/T2), а не «effective Optimal».
     #[test]
-    fn g610_productive_ram_fallback() {
-        let target =
-            crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(16 * 1024));
-        let p = ParallelSettings::select_preset(
-            ParallelProfile::Productive,
-            ModelChoice::FastInt8,
-            &target,
-        )
-        .unwrap();
-        assert_eq!(
-            (p.target.workers_per_process, p.target.ort_threads),
-            (4, 2),
-            "целевой Productive"
-        );
-        assert_eq!(
-            (p.settings.workers_per_process, p.settings.ort_threads),
-            (4, 2)
-        );
-        assert_eq!(p.settings.profile, ParallelProfile::Productive);
-
-        // fit = 1/2/3/4: до 4 Pocket эффективная конфигурация — Optimal.
-        for (avail, w, t) in [(2200, 1, 3), (2900, 2, 3), (3600, 2, 3), (4300, 4, 2)] {
-            let caps = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(avail));
+    fn g610_productive_target_independent_of_ram() {
+        for avail in [
+            Some(2200u64),
+            Some(2900),
+            Some(3600),
+            Some(4300),
+            Some(1500),
+            Some(0),
+            None,
+        ] {
+            let caps = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), avail);
             let p = ParallelSettings::select_preset(
                 ParallelProfile::Productive,
                 ModelChoice::FastInt8,
@@ -1942,64 +1990,51 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                (p.settings.workers_per_process, p.settings.ort_threads),
-                (w, t),
-                "fit для available={avail}"
+                ramh_tuple(&p.settings),
+                (1, 4, 4, 2),
+                "available={avail:?}: целевой Productive применяется целиком"
             );
-            assert_eq!((p.target.workers_per_process, p.target.ort_threads), (4, 2));
+            assert_eq!(p.settings, p.target, "available={avail:?}");
             assert_eq!(p.settings.profile, ParallelProfile::Productive);
-            assert!(p.diagnostics_line().contains("эффективно"));
-            if w < 4 {
+            assert!(
+                !p.reasons
+                    .iter()
+                    .any(|r| r.contains("не помещается") || r.contains("RAM")),
+                "available={avail:?}: {:?}",
+                p.reasons
+            );
+        }
+        // Другие N: Productive применяет СВОЮ цель, а не Optimal.
+        for n in [2u32, 10, 15, 18, 32, 64] {
+            let caps = crate::hwlimits::HardwareCapabilities::new(n, Some(16 * 1024), Some(2381));
+            let p = ParallelSettings::select_preset(
+                ParallelProfile::Productive,
+                ModelChoice::FastInt8,
+                &caps,
+            )
+            .unwrap();
+            assert!(
+                crate::hwlimits::is_within_cpu_limits(&p.settings, &caps),
+                "N={n}"
+            );
+            if p.settings == p.target {
+                assert_eq!(p.settings.profile, ParallelProfile::Productive, "N={n}");
+            } else {
+                // цель Productive превышает жёсткий CPU-предел → Optimal
                 assert!(
-                    p.reasons.iter().any(|r| r.contains("effective Optimal")),
-                    "причина fallback: {:?}",
+                    p.reasons.iter().any(|r| r.contains("CPU")),
+                    "N={n}: {:?}",
                     p.reasons
                 );
             }
         }
-        // fit=0 — недоступно, но fallback Optimal также помечен unavailable.
-        let zero = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(1500));
-        let p_zero = ParallelSettings::select_preset(
-            ParallelProfile::Productive,
-            ModelChoice::FastInt8,
-            &zero,
-        )
-        .unwrap();
-        assert!(!p_zero.available);
-        assert_eq!(
-            (
-                p_zero.settings.workers_per_process,
-                p_zero.settings.ort_threads
-            ),
-            (1, 3)
-        );
-        assert_eq!(
-            (p_zero.target.workers_per_process, p_zero.target.ort_threads),
-            (4, 2)
-        );
-
-        // Другие N: урезанный Productive не оставляет худший T.
-        for n in [10, 15, 18, 32, 64] {
-            let caps = crate::hwlimits::HardwareCapabilities::new(n, Some(16 * 1024), Some(3000));
-            let p = ParallelSettings::select_preset(
-                ParallelProfile::Productive,
-                ModelChoice::FastInt8,
-                &caps,
-            )
-            .unwrap();
-            let o = ParallelSettings::select_preset(
-                ParallelProfile::Optimal,
-                ModelChoice::FastInt8,
-                &caps,
-            )
-            .unwrap();
-            assert_eq!(
-                (p.settings.workers_per_process, p.settings.ort_threads),
-                (o.settings.workers_per_process, o.settings.ort_threads),
-                "N={n}: fallback на effective Optimal"
-            );
-            assert_eq!(p.settings.profile, ParallelProfile::Productive);
-        }
+        // Одноядерная машина: обе цели ограничены CPU-пределом W=1.
+        let one = crate::hwlimits::HardwareCapabilities::new(1, Some(8 * 1024), Some(8 * 1024));
+        let p =
+            ParallelSettings::select_preset(ParallelProfile::Productive, ModelChoice::Fast, &one)
+                .unwrap();
+        assert_eq!(ramh_tuple(&p.settings), (1, 1, 1, 1), "N=1 Productive");
+        assert!(crate::hwlimits::is_within_cpu_limits(&p.settings, &one));
     }
 
     /// G6.10: смена модели/точности пересчитывает ЦЕЛЬ активного
@@ -2038,43 +2073,42 @@ mod tests {
         assert_eq!(s.parallel_cpu.workers_per_process, 2);
     }
 
-    /// G6.10/D2: смена модели при низкой RAM применяет effective fallback
-    /// (Optimal), а не недостижимый target Productive.
+    /// G6.10/D2 + RAM ADVISORY HOTFIX: смена модели при низкой оценке RAM
+    /// применяет ЦЕЛЬ профиля новой модели/точности (не урезанную).
     #[test]
-    fn g610_model_change_uses_effective_fallback() {
-        let caps = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(3 * 1024));
+    fn g610_model_change_applies_target_at_low_ram() {
+        let caps = crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(2381));
         let mut s = GuiSettings {
             model: ModelChoice::FastInt8,
             parallel_cpu: ParallelSettings {
                 profile: ParallelProfile::Productive,
                 processes: 1,
-                workers_per_process: 4,
-                max_concurrent_chunks: 4,
-                ort_threads: 2,
+                workers_per_process: 2,
+                max_concurrent_chunks: 2,
+                ort_threads: 3,
             },
             ..Default::default()
         };
         assert!(s.apply_model_change_profile(ModelChoice::Fast, &caps));
         assert_eq!(
-            (
-                s.parallel_cpu.workers_per_process,
-                s.parallel_cpu.max_concurrent_chunks,
-                s.parallel_cpu.ort_threads
-            ),
-            (2, 2, 3),
-            "Fast INT8 Productive target W4/T2 не помещается → Optimal W2/T3"
+            ramh_tuple(&s.parallel_cpu),
+            (1, 4, 4, 2),
+            "Fast INT8 Productive W4/T2 даже при оценке 2381 МиБ"
         );
         assert_eq!(s.parallel_cpu.profile, ParallelProfile::Productive);
-        // Переключение на Slow при той же RAM: Slow Productive = W1/T4.
-        s.model = ModelChoice::Slow;
+        // Fast FP32 Productive — своя цель для N=8.
+        s.model = ModelChoice::Fast;
         assert!(s.apply_model_change_profile(ModelChoice::FastInt8, &caps));
+        let (w, t) = FAST_FP32_N8_PRODUCTIVE;
         assert_eq!(
-            (
-                s.parallel_cpu.workers_per_process,
-                s.parallel_cpu.ort_threads
-            ),
-            (1, 4)
+            ramh_tuple(&s.parallel_cpu),
+            (1, w, w, t),
+            "Fast FP32 Productive N=8"
         );
+        // Переключение на Slow при той же оценке: Slow Productive = W1/T4.
+        s.model = ModelChoice::Slow;
+        assert!(s.apply_model_change_profile(ModelChoice::Fast, &caps));
+        assert_eq!(ramh_tuple(&s.parallel_cpu), (1, 1, 1, 4));
         assert_eq!(s.parallel_cpu.profile, ParallelProfile::Productive);
     }
 
