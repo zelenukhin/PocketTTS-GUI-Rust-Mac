@@ -442,10 +442,26 @@ impl ShtormApp {
                     || saved.max_concurrent_chunks != target.max_concurrent_chunks
                     || saved.ort_threads != target.ort_threads
                 {
+                    // В v1.2 параметры авто-профиля могли быть урезаны по
+                    // мгновенной оценке RAM (RAM ADVISORY HOTFIX). Сохранённые
+                    // значения не переписываются молча — понятное предложение
+                    // нажать соответствующую кнопку; клик применит именно цель.
+                    let tuple = |s: &crate::settings::ParallelSettings| {
+                        format!(
+                            "P{} W{} C{} T{}",
+                            s.processes,
+                            s.workers_per_process,
+                            s.max_concurrent_chunks,
+                            s.ort_threads
+                        )
+                    };
                     profile_note = format!(
-                        "сохранён профиль {} со старыми P/W/C/T; новые параметры не \
-                         применены автоматически — нажмите «{}» для обновления",
+                        "сохранён профиль {} с параметрами {}, отличными от цели \
+                         профиля ({}); нажмите «{}», чтобы применить актуальные \
+                         параметры",
                         saved.profile.label(),
+                        tuple(&saved),
+                        tuple(&target),
                         saved.profile.label()
                     );
                 }
@@ -455,11 +471,14 @@ impl ShtormApp {
             note = format!("{note}; {profile_note}");
         }
         // R6: заметка видна не только по наведению на бейдж, но и в журнале.
-        let log = if parallel_note.is_empty() {
-            String::new()
-        } else {
-            format!("{parallel_note}\n")
-        };
+        // RAM ADVISORY HOTFIX: предложение нажать профиль (сохранённые
+        // параметры отличаются от цели — в т.ч. урезанные в v1.2 по оценке
+        // RAM) — тоже в журнале, а не только по наведении на бейдж.
+        let log = [parallel_note, profile_note]
+            .iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("{n}\n"))
+            .collect::<String>();
         // G5.2 (визуальный контроль): ни один кадр ещё не нарисован — если
         // пометить тему «применённой» здесь, update() никогда не вызовет
         // set_visuals и приложение стартует со светлым дефолтом eframe даже
@@ -953,6 +972,16 @@ impl ShtormApp {
                 self.log.drain(..pos + 1);
             }
         }
+    }
+
+    /// RAM ADVISORY HOTFIX: предупреждение о риске нехватки памяти для
+    /// текущей конфигурации (оценка доступной — кэш TTL ~1.5 с в hwlimits).
+    /// Только предупреждение: валидность задания (`validate`) и доступность
+    /// кнопки запуска от оценки RAM не зависят.
+    fn ram_advisory(&self) -> Option<crate::hwlimits::RamAdvisory> {
+        let cfg = self.settings.parallel_config();
+        let caps = crate::hwlimits::HardwareCapabilities::detect();
+        crate::hwlimits::assess_ram(&cfg, &caps, self.settings.model.precision()).advisory()
     }
 
     /// Валидация путей/параметров. ffmpeg проверяется общим `resolve_ffmpeg`
@@ -1735,6 +1764,26 @@ fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
     );
 }
 
+/// Доступность кнопки «Запустить синтез»: только ошибки валидации и живое
+/// задание. Оценка RAM (предупреждение, RAM ADVISORY HOTFIX) сюда НЕ входит.
+fn run_enabled(errors: &[String], job_running: bool) -> bool {
+    errors.is_empty() && !job_running
+}
+
+/// RAM ADVISORY HOTFIX: предупреждение о риске нехватки памяти перед
+/// запуском. Не блокирует запуск (кнопка остаётся доступной — пользователь
+/// запускает осознанно); Critical — заметная строка с акцентом.
+fn ram_advisory_label(ui: &mut egui::Ui, advisory: &crate::hwlimits::RamAdvisory) {
+    let text = soft_wrap_paths(&advisory.message);
+    let mut rich = egui::RichText::new(text).color(warn_color(ui));
+    rich = if advisory.level == crate::hwlimits::RamAdvisoryLevel::Critical {
+        rich.strong()
+    } else {
+        rich.small()
+    };
+    ui.add(egui::Label::new(rich).wrap());
+}
+
 /// Мягкие точки переноса для длинных путей: невидимый U+200B после
 /// разделителей и каждых 24 символов. Текст визуально не меняется, но
 /// egui может переносить длинный путь, а не обрезать его краем панели.
@@ -1797,12 +1846,14 @@ fn combo_row(
 const BROWSE_BUTTON_WIDTH: f32 = 92.0;
 
 /// G6.6/G6.8: блок «Параллельная обработка» для каталога. Кнопки пресетов
-/// задают ПОЛНУЮ конфигурацию (адаптация под CPU/RAM текущей машины);
-/// ручная правка любого поля переводит профиль в «Свой». Диапазоны значений
-/// определяются реальными характеристиками компьютера (`hwlimits`):
-/// P 1..=N, W 1..=floor(N/P), C 1..=P×W, T 1..=16 — фиксированные потолки
-/// (P≤2, W≤2, P×W≤4) сняты; превышение бюджета C×T>N и нехватка RAM —
-/// неблокирующие предупреждения (запуск перепроверяет RAM).
+/// задают ПОЛНУЮ конфигурацию — цель по процессору, модели и точности; от
+/// мгновенной оценки RAM она НЕ зависит (RAM ADVISORY HOTFIX: в v1.2 клик
+/// мог дать урезанные по оценке числа). Ручная правка любого поля переводит
+/// профиль в «Свой». Диапазоны значений определяются реальными
+/// характеристиками компьютера (`hwlimits`): P 1..=N, W 1..=floor(N/P),
+/// C 1..=P×W, T 1..=16 — фиксированные потолки (P≤2, W≤2, P×W≤4) сняты;
+/// превышение бюджета C×T>N и риск нехватки RAM — неблокирующие
+/// предупреждения.
 fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
     use crate::settings::{ParallelProfile, ParallelSettings};
 
@@ -1965,10 +2016,28 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
         // Это диагностика, а не скрытый пересчёт: сохранённые P/W/C/T не
         // меняются, пока пользователь не нажмёт профиль.
         if let Some(sel) = ParallelSettings::select_preset(cfg.profile, s.model, &caps) {
-            let mut line = sel.diagnostics_line();
-            if sel.settings != cfg {
-                line.push_str(" · текущие параметры отличаются — нажмите профиль");
-            }
+            let tuple = |s: &ParallelSettings| {
+                format!(
+                    "P{} W{} C{} T{}",
+                    s.processes, s.workers_per_process, s.max_concurrent_chunks, s.ort_threads
+                )
+            };
+            let line = if sel.settings != cfg {
+                // RAM ADVISORY HOTFIX: сохранённые параметры авто-профиля
+                // (в т.ч. урезанные в v1.2 по мгновенной оценке RAM) отличаются
+                // от цели — понятное предложение нажать кнопку; само ничего не
+                // применяется.
+                format!(
+                    "профиль «{}»: сохранённые параметры {} отличаются от цели {} — нажмите \
+                     кнопку «{}», чтобы применить её",
+                    cfg.profile.label(),
+                    tuple(&cfg),
+                    tuple(&sel.settings),
+                    cfg.profile.label()
+                )
+            } else {
+                sel.diagnostics_line()
+            };
             hint(ui, line);
         }
         // сводная валидация той же логикой, что и при запуске (G6.8):
@@ -2007,13 +2076,25 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                  конкуренция за вычислительные ресурсы (запуск не запрещён)",
             );
         }
-        if !v.ram.fits {
-            hint(
-                ui,
-                "Недостаточно RAM для этой конфигурации: перед запуском она будет \
-                 перепроверена; при нехватке синтез не начнётся с объяснением — \
-                 уменьшите Pocket или выберите INT8. Сохранённые настройки не меняются",
+        // RAM ADVISORY HOTFIX: риск нехватки памяти — предупреждение, не
+        // запрет. Полный текст (обе оценки, «синтез будет запущен с выбранными
+        // параметрами») — в закреплённой нижней панели у кнопки запуска; здесь
+        // краткая строка, подробности — по наведению.
+        if let Some(adv) = v.ram.advisory() {
+            let text = format!(
+                "⚠ {} — возможна нехватка памяти (замедление, подкачка); запуск не \
+                 запрещён",
+                v.ram.compact_line()
             );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(soft_wrap_paths(&text))
+                        .small()
+                        .color(warn_color(ui)),
+                )
+                .wrap(),
+            )
+            .on_hover_text(&adv.message);
         }
         if cfg.ort_threads != 4 {
             hint(
@@ -2182,6 +2263,15 @@ impl ShtormApp {
         // Валидация — один раз за кадр (ffmpeg-проверка кэшируется внутри).
         let errors = self.validate();
         let job_running = self.job.is_some();
+        // RAM ADVISORY HOTFIX: предупреждение о риске нехватки памяти — ДО
+        // запуска, рядом с кнопкой; валидность задания от оценки RAM не
+        // зависит. На время задания предупреждение не показывается и ничего
+        // автоматически не пересчитывается (оценка — кэш TTL в hwlimits).
+        let ram_advisory = if job_running {
+            None
+        } else {
+            self.ram_advisory()
+        };
 
         // ---- верхняя область: название + краткий статус загрузки настроек ----
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
@@ -2337,8 +2427,10 @@ impl ShtormApp {
             // horizontal_wrapped: на узком окне кнопки переносятся на вторую
             // строку, а не уезжают за край.
             ui.horizontal_wrapped(|ui| {
+                // RAM ADVISORY HOTFIX: оценка RAM в условие доступности НЕ
+                // входит — только ошибки валидации и живое задание.
                 let run = ui.add_enabled(
-                    errors.is_empty() && !job_running,
+                    run_enabled(&errors, job_running),
                     egui::Button::new(egui::RichText::new("Запустить синтез").strong())
                         .min_size(egui::vec2(160.0, 26.0)),
                 );
@@ -2397,6 +2489,15 @@ impl ShtormApp {
                     .on_hover_text(errors.join("\n"));
                 }
             });
+
+            // RAM ADVISORY HOTFIX: предупреждение о риске нехватки памяти до
+            // запуска — заметная строка (Critical — с акцентом), но НЕ
+            // блокирующая: кнопка «Запустить синтез» остаётся доступной,
+            // запуск — осознанное действие пользователя. Без повторяющихся
+            // диалогов и автоподтверждений.
+            if let Some(adv) = &ram_advisory {
+                ram_advisory_label(ui, adv);
+            }
 
             // Рабочий статус (ход задания / сохранения) — отдельно от статуса
             // загрузки конфига в верхней панели.
@@ -3348,6 +3449,541 @@ mod tests {
         );
     }
 
+    // ===== RAM ADVISORY HOTFIX (PR №3): фактические клики профиля в GUI =====
+
+    /// Текст галереи для сравнения с целой фразой: без «мягких» точек переноса
+    /// (U+200B после разделителей и каждых 24 символов — `soft_wrap_paths`),
+    /// переносы строк визуального wrap — пробелом.
+    fn ramh_plain(galley: &str) -> String {
+        galley.replace('\u{200B}', "").replace('\n', " ")
+    }
+
+    /// Прямоугольник отрисованного текста, РАВНОГО `text` (кнопка/подпись), из
+    /// фигур кадра — включая вложенные группы (`Shape::Vec`).
+    fn ramh_text_rect(full: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if ramh_plain(t.galley.text()) == text => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        full.shapes.iter().find_map(|cs| walk(&cs.shape, text))
+    }
+
+    /// Все тексты кадра, содержащие `needle` (проверка наличия предупреждений).
+    fn ramh_texts_containing(full: &egui::FullOutput, needle: &str) -> Vec<String> {
+        fn walk(shape: &egui::Shape, needle: &str, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let text = ramh_plain(t.galley.text());
+                    if text.contains(needle) {
+                        out.push(text);
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, needle, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in &full.shapes {
+            walk(&cs.shape, needle, &mut out);
+        }
+        out
+    }
+
+    /// Кадр `update_ui` с реалистичным окном (вся форма видна без прокрутки).
+    /// egui размечает закреплённые панели по размеру ПРЕДЫДУЩЕГО кадра, поэтому
+    /// перед запрошенным кадром всегда выполняется прогревочный (без событий):
+    /// иначе содержимое нижней панели обрезается клипом первого кадра.
+    fn ramh_frame(
+        app: &mut ShtormApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let screen = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 2600.0),
+        ));
+        let warm = egui::RawInput {
+            screen_rect: screen,
+            ..Default::default()
+        };
+        let _ = ctx.run(warm, |ctx| app.update_ui(ctx));
+        let raw = egui::RawInput {
+            screen_rect: screen,
+            events,
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| app.update_ui(ctx))
+    }
+
+    /// Клик основной кнопкой в точке (нажатие + отпускание в одном кадре).
+    fn ramh_click(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// §2: фактический клик по кнопкам профиля (не только pure helper) при
+    /// оценке RAM 2381 МиБ применяет ЦЕЛЕВЫЕ значения: Fast INT8
+    /// «Производительный» → P1 W4 C4 T2, «Оптимальный» → P1 W2 C2 T3; режим
+    /// (подпись «Режим: …») и числовые поля следуют за выбором.
+    #[test]
+    fn ramh_gui_click_applies_target_at_low_ram_estimate() {
+        let _caps = crate::hwlimits::inject_caps(crate::hwlimits::HardwareCapabilities::new(
+            8,
+            Some(16 * 1024),
+            Some(2381),
+        ));
+        let conf = close_sandbox("ramh_click");
+        let mut app = ShtormApp::with_conf_path(conf);
+        app.settings.model = ModelChoice::FastInt8;
+        app.settings.pauses_open = true;
+        let ctx = egui::Context::default();
+        ctx.style_mut(|st| st.animation_time = 0.0);
+
+        let full = ramh_frame(&mut app, &ctx, vec![]);
+        let tuple = |s: &crate::settings::ParallelSettings| {
+            (
+                s.processes,
+                s.workers_per_process,
+                s.max_concurrent_chunks,
+                s.ort_threads,
+            )
+        };
+        // «Производительный»
+        let prod = ramh_text_rect(&full, "Производительный").expect("кнопка отрисована");
+        let full = ramh_frame(&mut app, &ctx, ramh_click(prod.center()));
+        assert_eq!(
+            tuple(&app.settings.parallel_cpu),
+            (1, 4, 4, 2),
+            "клик «Производительный» применяет цель W4/T2, а не урезанную по оценке RAM"
+        );
+        assert_eq!(
+            app.settings.parallel_cpu.profile,
+            crate::settings::ParallelProfile::Productive
+        );
+        assert!(
+            !ramh_texts_containing(&full, "Режим: Производительный").is_empty(),
+            "подпись режима обновилась"
+        );
+        // «Оптимальный»
+        let opt = ramh_text_rect(&full, "Оптимальный").expect("кнопка отрисована");
+        ramh_frame(&mut app, &ctx, ramh_click(opt.center()));
+        assert_eq!(tuple(&app.settings.parallel_cpu), (1, 2, 2, 3));
+        assert_eq!(
+            app.settings.parallel_cpu.profile,
+            crate::settings::ParallelProfile::Optimal
+        );
+    }
+
+    fn ramh_tuple(s: &crate::settings::ParallelSettings) -> (u32, u32, u32, u32) {
+        (
+            s.processes,
+            s.workers_per_process,
+            s.max_concurrent_chunks,
+            s.ort_threads,
+        )
+    }
+
+    /// Песочница с валидными для GUI входами: текст, WAV-голос, фиктивный
+    /// каталог модели Fast FP32 (граф — пустышка: валидация путей и
+    /// аппаратная проверка проходят, задание честно падает на загрузке
+    /// модели), существующий каталог результата.
+    fn ramh_valid_inputs(app: &mut ShtormApp, conf: &std::path::Path) {
+        let d = conf.parent().expect("каталог песочницы").to_path_buf();
+        let text = d.join("book.txt");
+        let voice = d.join("voice.wav");
+        let models = d.join("models");
+        let out = d.join("out");
+        std::fs::write(&text, "Текст для запуска.").unwrap();
+        std::fs::write(&voice, b"RIFF....WAVE").unwrap();
+        std::fs::create_dir_all(models.join("ru-v2-fast")).unwrap();
+        std::fs::write(models.join("ru-v2-fast").join("flow_lm_main.onnx"), b"fake").unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        app.settings.model = ModelChoice::Fast;
+        app.settings.text_file = text.display().to_string();
+        app.settings.voice_wav = voice.display().to_string();
+        app.settings.onnx_base = models.display().to_string();
+        app.settings.out_dir = out.display().to_string();
+        app.settings.format = crate::settings::OutputFormatChoice::Wav;
+    }
+
+    /// Дождаться завершения фонового задания (кадры прогоняются, пока
+    /// `poll_job` не приберёт закончившийся поток).
+    fn ramh_drain_job(app: &mut ShtormApp, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        while app.job.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "задание не завершилось за отведённое время"
+            );
+            ramh_frame(app, ctx, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
+    fn ramh_low_ram_caps() -> crate::hwlimits::HardwareCapabilities {
+        crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(2381))
+    }
+
+    /// §1/§3: при оценке доступной 2381 МиБ (< 2600 МиБ — потребность одного
+    /// Pocket FP32 с запасом; сценарий скриншота владельца, где v1.2
+    /// отказывала) предупреждение видно ДО запуска, валидация от оценки RAM
+    /// не зависит, автозапуска нет — и клик «Запустить синтез» запускает
+    /// задание с выбранными параметрами.
+    #[test]
+    fn ramh_gui_warns_but_keeps_run_enabled_at_low_ram_estimate() {
+        let _caps = crate::hwlimits::inject_caps(ramh_low_ram_caps());
+        let conf = close_sandbox("ramh_run");
+        let mut app = ShtormApp::with_conf_path(conf.clone());
+        ramh_valid_inputs(&mut app, &conf);
+        app.settings.parallel_cpu = crate::settings::ParallelSettings {
+            profile: crate::settings::ParallelProfile::Custom,
+            processes: 1,
+            workers_per_process: 1,
+            max_concurrent_chunks: 1,
+            ort_threads: 2,
+        };
+        let ctx = egui::Context::default();
+        ctx.style_mut(|st| st.animation_time = 0.0);
+        let full = ramh_frame(&mut app, &ctx, vec![]);
+        let warnings = ramh_texts_containing(&full, "возможна нехватка памяти");
+        assert!(
+            !warnings.is_empty(),
+            "предупреждение RAM не отрисовано; тексты с «RAM»: {:?}",
+            ramh_texts_containing(&full, "RAM")
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w
+                    .contains("Оценка потребности с запасом: 2.5 ГБ; оценка доступной: 2.3 ГБ")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("синтез будет запущен с выбранными параметрами")),
+            "{warnings:?}"
+        );
+        // валидация от оценки RAM не зависит
+        assert!(
+            !ramh_texts_containing(&full, "✓ параметры валидны").is_empty(),
+            "оценка RAM не является ошибкой валидации"
+        );
+        assert!(ramh_texts_containing(&full, "проблем(ы)").is_empty());
+        for banned in ["Недостаточно", "не помещается", "RAM RAM"] {
+            assert!(
+                ramh_texts_containing(&full, banned).is_empty(),
+                "«{banned}» недопустимо по одной оценке"
+            );
+        }
+        // без клика задание само не запускается
+        assert!(app.job.is_none(), "никакого автозапуска");
+        // клик «Запустить синтез» — задание запущено с выбранными параметрами
+        let run = ramh_text_rect(&full, "Запустить синтез").expect("кнопка запуска отрисована");
+        ramh_frame(&mut app, &ctx, ramh_click(run.center()));
+        assert!(app.job.is_some(), "оценка RAM не запрещает запуск");
+        ramh_drain_job(&mut app, &ctx);
+        assert!(
+            app.log
+                .contains("аппаратная проверка: 8 лог. ядер | P=1 W=1 C=1 T=2"),
+            "запущена ровно выбранная конфигурация: {}",
+            app.log
+        );
+        assert!(
+            !app.log.contains("Недостаточно оперативной памяти"),
+            "{}",
+            app.log
+        );
+        assert_eq!(
+            ramh_tuple(&app.settings.parallel_cpu),
+            (1, 1, 1, 2),
+            "настройки не подменены"
+        );
+    }
+
+    /// Во время задания кнопка «Запустить синтез» отключена (клик ничего не
+    /// запускает), предупреждение RAM не показывается и параметры не
+    /// пересчитываются.
+    #[test]
+    fn ramh_gui_run_button_disabled_while_job_runs() {
+        let _caps = crate::hwlimits::inject_caps(ramh_low_ram_caps());
+        let conf = close_sandbox("ramh_run_disabled");
+        let mut app = ShtormApp::with_conf_path(conf.clone());
+        ramh_valid_inputs(&mut app, &conf);
+        app.settings.parallel_cpu = crate::settings::ParallelSettings {
+            profile: crate::settings::ParallelProfile::Productive,
+            processes: 1,
+            workers_per_process: 1,
+            max_concurrent_chunks: 1,
+            ort_threads: 2,
+        };
+        // живое задание: фиктивный поток ждёт флага отмены
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_thread = std::sync::Arc::clone(&cancel);
+        let thread = std::thread::spawn(move || {
+            while !cancel_thread.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let (_tx, rx) = std::sync::mpsc::channel::<crate::job::JobEvent>();
+        app.job = Some(JobHandle {
+            cancel: std::sync::Arc::clone(&cancel),
+            rx,
+            thread: Some(thread),
+        });
+        app.status = "генерация…".into();
+        let ctx = egui::Context::default();
+        ctx.style_mut(|st| st.animation_time = 0.0);
+        let full = ramh_frame(&mut app, &ctx, vec![]);
+        // полное предупреждение ДО запуска (нижняя панель) во время задания
+        // не показывается; краткая диагностическая строка блока параллельной
+        // обработки относится к выбранной конфигурации и остаётся
+        assert!(
+            ramh_texts_containing(&full, "Оценка потребности с запасом:").is_empty(),
+            "во время задания предупреждение о запуске не показывается"
+        );
+        let run = ramh_text_rect(&full, "Запустить синтез").expect("кнопка запуска отрисована");
+        ramh_frame(&mut app, &ctx, ramh_click(run.center()));
+        assert!(app.job.is_some(), "задание всё ещё живо");
+        assert_eq!(
+            app.status, "генерация…",
+            "клик по отключённой кнопке не запускает второе задание"
+        );
+        assert_eq!(
+            ramh_tuple(&app.settings.parallel_cpu),
+            (1, 1, 1, 2),
+            "параметры во время задания не пересчитываются"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        ramh_drain_job(&mut app, &ctx);
+    }
+
+    /// Critical: заметное предупреждение ДО запуска, без автозапуска —
+    /// запуск только осознанным кликом. Неизвестная доступная память —
+    /// честное «неизвестно» вместо выдуманного числа.
+    #[test]
+    fn ramh_gui_critical_and_unknown_ram_are_noticeable_not_blocking() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|st| st.animation_time = 0.0);
+        // Критическое давление ОС — предупреждение даже когда сама оценка
+        // вписывается (8000 МиБ).
+        {
+            let _caps = crate::hwlimits::inject_caps(
+                crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(8000))
+                    .with_pressure(crate::hwlimits::MemoryPressure::Critical),
+            );
+            let conf = close_sandbox("ramh_critical");
+            let mut app = ShtormApp::with_conf_path(conf.clone());
+            ramh_valid_inputs(&mut app, &conf);
+            let full = ramh_frame(&mut app, &ctx, vec![]);
+            let warnings = ramh_texts_containing(&full, "критическая нехватка оперативной памяти");
+            assert!(
+                !warnings.is_empty(),
+                "Critical должен быть заметен: {}",
+                "кадр без предупреждения"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("синтез будет запущен с выбранными параметрами")),
+                "{warnings:?}"
+            );
+            assert!(app.job.is_none(), "Critical не запускает задание сам");
+            let run = ramh_text_rect(&full, "Запустить синтез").expect("кнопка запуска");
+            ramh_frame(&mut app, &ctx, ramh_click(run.center()));
+            assert!(app.job.is_some(), "Critical — предупреждение, а не запрет");
+            ramh_drain_job(&mut app, &ctx);
+        }
+        // Давление warning при вписывающейся оценке — предупреждение.
+        {
+            let _caps = crate::hwlimits::inject_caps(
+                crate::hwlimits::HardwareCapabilities::new(8, Some(16 * 1024), Some(8000))
+                    .with_pressure(crate::hwlimits::MemoryPressure::Warning),
+            );
+            let conf = close_sandbox("ramh_warning");
+            let mut app = ShtormApp::with_conf_path(conf.clone());
+            ramh_valid_inputs(&mut app, &conf);
+            let full = ramh_frame(&mut app, &ctx, vec![]);
+            assert!(
+                !ramh_texts_containing(&full, "Давление памяти").is_empty(),
+                "warning-давление — предупреждение"
+            );
+        }
+        // Неизвестная доступная память.
+        {
+            let _caps = crate::hwlimits::inject_caps(crate::hwlimits::HardwareCapabilities::new(
+                8,
+                Some(16 * 1024),
+                None,
+            ));
+            let conf = close_sandbox("ramh_unknown");
+            let mut app = ShtormApp::with_conf_path(conf.clone());
+            ramh_valid_inputs(&mut app, &conf);
+            let full = ramh_frame(&mut app, &ctx, vec![]);
+            let warnings = ramh_texts_containing(&full, "оценка доступной памяти неизвестна");
+            assert!(!warnings.is_empty(), "неизвестный замер назван честно");
+            assert!(
+                !ramh_texts_containing(&full, "✓ параметры валидны").is_empty(),
+                "неизвестная оценка не запрещает запуск"
+            );
+            assert!(app.job.is_none());
+        }
+    }
+
+    /// §2: конфиг v1.2 с урезанным по оценке RAM авто-профилем (Fast FP32,
+    /// «Производительный» W1/T2) не переписывается молча: в журнале и в
+    /// блоке — понятное предложение нажать кнопку; клик применяет именно
+    /// цель (при той же низкой оценке, при которой v1.2 урезала); цель
+    /// сохраняется штатным закрытием и переживает перезапуск.
+    #[test]
+    fn ramh_gui_v12_cut_profile_hint_click_and_restart() {
+        let _caps = crate::hwlimits::inject_caps(ramh_low_ram_caps());
+        let conf = close_sandbox("ramh_stale_profile");
+        std::fs::write(
+            &conf,
+            r#"{"model":"Fast","parallel_cpu":{"profile":"Productive","processes":1,"workers_per_process":1,"max_concurrent_chunks":1,"ort_threads":2}}"#,
+        )
+        .unwrap();
+        let (w, t) = crate::settings::FAST_FP32_N8_PRODUCTIVE;
+        let target = format!("P1 W{w} C{w} T{t}");
+        let mut app = ShtormApp::with_conf_path(conf.clone());
+        assert_eq!(app.settings_load, crate::app::SettingsLoadState::Loaded);
+        assert_eq!(
+            ramh_tuple(&app.settings.parallel_cpu),
+            (1, 1, 1, 2),
+            "сохранённые значения не переписаны молча"
+        );
+        assert!(
+            app.load_note
+                .contains("нажмите «Производительный», чтобы применить актуальные параметры"),
+            "подсказка: {}",
+            app.load_note
+        );
+        assert!(
+            app.load_note.contains("P1 W1 C1 T2") && app.load_note.contains(&target),
+            "подсказка называет сохранённые и целевые значения: {}",
+            app.load_note
+        );
+        assert!(
+            app.log.contains("нажмите «Производительный»"),
+            "предложение видно в журнале, а не только по наведении: {}",
+            app.log
+        );
+        let ctx = egui::Context::default();
+        ctx.style_mut(|st| st.animation_time = 0.0);
+        app.settings.pauses_open = true;
+        let full = ramh_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            ramh_tuple(&app.settings.parallel_cpu),
+            (1, 1, 1, 2),
+            "кадр без действий ничего не применяет"
+        );
+        assert!(
+            !ramh_texts_containing(&full, "сохранённые параметры P1 W1 C1 T2").is_empty(),
+            "в блоке параллельной обработки — предложение нажать профиль"
+        );
+        // клик «Производительный» → именно цель, режим — «Производительный»
+        let prod = ramh_text_rect(&full, "Производительный").expect("кнопка отрисована");
+        let full = ramh_frame(&mut app, &ctx, ramh_click(prod.center()));
+        assert_eq!(
+            ramh_tuple(&app.settings.parallel_cpu),
+            (1, w, w, t),
+            "клик применяет целевые параметры, а не урезанные по оценке RAM"
+        );
+        assert_eq!(
+            app.settings.parallel_cpu.profile,
+            crate::settings::ParallelProfile::Productive
+        );
+        assert!(
+            !ramh_texts_containing(&full, "Режим: Производительный").is_empty(),
+            "подпись режима"
+        );
+        // сохранение и перезапуск: цель сохранена, подсказки больше нет
+        let cmds = close_frame(&mut app, true);
+        assert!(has_close(&cmds), "фактическое закрытие отправлено");
+        let app2 = ShtormApp::with_conf_path(conf);
+        assert_eq!(ramh_tuple(&app2.settings.parallel_cpu), (1, w, w, t));
+        assert_eq!(
+            app2.settings.parallel_cpu.profile,
+            crate::settings::ParallelProfile::Productive
+        );
+        assert!(
+            !app2.load_note.contains("нажмите «"),
+            "после применения подсказки нет: {}",
+            app2.load_note
+        );
+    }
+
+    /// Ручные конфигурации (Custom) — P2W1C2T2 и P1W2C2T2 — при низкой оценке
+    /// RAM не подменяются ни при кадре, ни блоком профилей; предупреждение
+    /// показывается, запуск не запрещён.
+    #[test]
+    fn ramh_gui_manual_configs_untouched_at_low_ram_estimate() {
+        let _caps = crate::hwlimits::inject_caps(ramh_low_ram_caps());
+        let ctx = egui::Context::default();
+        ctx.style_mut(|st| st.animation_time = 0.0);
+        for (p, w) in [(2u32, 1u32), (1, 2)] {
+            let conf = close_sandbox(&format!("ramh_manual_p{p}w{w}"));
+            let mut app = ShtormApp::with_conf_path(conf);
+            app.settings.model = ModelChoice::Fast;
+            app.settings.pauses_open = true;
+            app.settings.parallel_cpu = crate::settings::ParallelSettings {
+                profile: crate::settings::ParallelProfile::Custom,
+                processes: p,
+                workers_per_process: w,
+                max_concurrent_chunks: 2,
+                ort_threads: 2,
+            };
+            for _ in 0..3 {
+                let full = ramh_frame(&mut app, &ctx, vec![]);
+                assert_eq!(
+                    ramh_tuple(&app.settings.parallel_cpu),
+                    (p, w, 2, 2),
+                    "ручная конфигурация не подменена"
+                );
+                assert_eq!(
+                    app.settings.parallel_cpu.profile,
+                    crate::settings::ParallelProfile::Custom
+                );
+                assert!(
+                    !ramh_texts_containing(&full, "возможна нехватка памяти").is_empty(),
+                    "предупреждение показывается"
+                );
+                assert!(
+                    !ramh_texts_containing(&full, "✓ параметры валидны").is_empty()
+                        || !ramh_texts_containing(&full, "проблем(ы)").is_empty()
+                );
+            }
+            // явный клик по кнопке профиля заменяет ручную конфигурацию целью
+            let full = ramh_frame(&mut app, &ctx, vec![]);
+            let opt = ramh_text_rect(&full, "Оптимальный").expect("кнопка отрисована");
+            ramh_frame(&mut app, &ctx, ramh_click(opt.center()));
+            assert_eq!(
+                ramh_tuple(&app.settings.parallel_cpu),
+                (1, 2, 2, 2),
+                "«Оптимальный» Fast FP32 N=8 — цель W2/T2 при низкой оценке RAM"
+            );
+        }
+    }
+
     /// G6.10/D1: первый запуск без конфига применяет актуальный Optimal
     /// (Fast FP32 W2/T2 на N=8), а не исторический дефолт W2/T4.
     #[test]
@@ -3397,10 +4033,19 @@ mod tests {
             (2, 4),
             "старые P/W/C/T сохранены"
         );
+        // дефолтная модель Slow: цель Optimal на N=8 — W1/T4
         assert!(
-            app.load_note.contains("не применены") && app.load_note.contains("нажмите"),
-            "подсказка: {}",
             app.load_note
+                .contains("нажмите «Оптимальный», чтобы применить актуальные параметры")
+                && app.load_note.contains("P1 W2 C2 T4")
+                && app.load_note.contains("цели профиля (P1 W1 C1 T4)"),
+            "подсказка называет кнопку, сохранённые и целевые значения: {}",
+            app.load_note
+        );
+        assert!(
+            app.log.contains("нажмите «Оптимальный»"),
+            "предложение видно в журнале: {}",
+            app.log
         );
 
         let custom = close_sandbox("loaded_custom");

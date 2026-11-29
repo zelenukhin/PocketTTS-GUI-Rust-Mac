@@ -3,18 +3,17 @@
 //! Единая модель для GUI, валидации настроек и production-конвейера:
 //! жёсткие диапазоны определяются реальными характеристиками компьютера
 //! (логические ядра CPU), а не фиксированными константами. Оценка доступной
-//! RAM снимается системными API в момент отображения/запуска и проверяется
-//! повторно непосредственно перед стартом задания.
+//! RAM снимается системными API в момент отображения/запуска и повторно
+//! непосредственно перед стартом задания.
 //!
 //! Разделение слоёв (ТЗ §6):
 //! 1. `HardwareCapabilities::detect()` — характеристики реального железа;
 //! 2. чистая вычислительная логика (`clamp_to_hardware`,
-//!    `is_within_cpu_limits`, `combo_ranges`, `ram_admission`) —
+//!    `is_within_cpu_limits`, `combo_ranges`, `assess_ram`) —
 //!    детерминированно тестируется на подставных характеристиках;
 //! 3. валидация конфигурации (`validate`) + формирование предупреждений;
-//! 4. проверка памяти перед запуском — `ram_admission` на свежих
-//!    характеристиках (GUI и конвейер вызывают одну и ту же функцию,
-//!    молчаливых расхождений «GUI разрешил — конвейер подменил» нет).
+//! 4. оценка RAM перед запуском — `assess_ram` на свежих характеристиках
+//!    (GUI и конвейер вызывают одну и ту же функцию).
 //!
 //! Правила (ТЗ §4):
 //! - `1 ≤ P ≤ N` (N — логические ядра CPU);
@@ -24,12 +23,23 @@
 //! - `C × T ≤ N` — рекомендация: превышение даёт неблокирующее
 //!   предупреждение, но не запрещает конфигурацию и не уменьшает T.
 //!
-//! Оценки RAM (ТЗ §5) централизованы здесь и используются везде:
-//! один Pocket ≈ 1100 МиБ FP32 / 700 МиБ INT8 (замеры
-//! docs/CPU_BATCH_WORKERS_RESEARCH.md и out/parallel_bench: P1W1 RSS
-//! 1091 МБ на M1; P2W2 — 3717 МБ ≤ 4×1100, т.е. оценка покрывает и
-//! накладные расходы процессов/IPC с запасом, отдельный член не нужен),
-//! резерв 1500 МиБ для GUI/ОС/кодирования звука.
+//! **RAM — предупреждение, а не условие запуска** (RAM ADVISORY HOTFIX,
+//! PR №3; до v1.2 включительно оценка была жёстким допуском — история в
+//! docs/PARALLEL_LIMITS.md). Оценка доступной памяти macOS — эвристика
+//! (`estimate_available_mb_pure`): при обычной фоновой нагрузке она
+//! занижает доступную память и в v1.2 блокировала даже один Pocket. Теперь
+//! `assess_ram` даёт приблизительные диагностические ориентиры, а
+//! `RamAssessment::advisory` — предупреждение о риске замедления, подкачки
+//! (swap) или аварийного завершения. Валидное задание по оценке не
+//! запрещается и не подменяется; жёсткими остаются только структурные
+//! инварианты P/W/C/T (`is_within_cpu_limits`).
+//!
+//! Ориентиры RAM централизованы здесь и используются везде: один Pocket
+//! ≈ 1100 МиБ FP32 / 700 МиБ INT8, резерв 1500 МиБ для GUI/ОС/кодирования
+//! звука. Это ПРИБЛИЗИТЕЛЬНАЯ оценка с запасом (замеры RSS:
+//! docs/CPU_BATCH_WORKERS_RESEARCH.md и out/parallel_bench), а не
+//! фактическая потребность в физической памяти (G6.9: физический footprint
+//! ≈0.37–0.43 ГиБ на Pocket).
 
 use crate::settings::ParallelSettings;
 use shtorm_engine::ModelPrecision;
@@ -47,23 +57,23 @@ pub const ORT_THREADS_MAX: u32 = 16;
 /// покрывает легальные many-core машины (W ≤ N/P ≤ N).
 pub const MAX_IPC_WORKERS: usize = 256;
 
-/// Оценка RAM одного Pocket (5 ONNX-сессий), МиБ — замеры
-/// docs/CPU_BATCH_WORKERS_RESEARCH.md (§4/§11) и M1-бенчмарка
-/// out/parallel_bench (P1W1 RSS 1091 МБ FP32).
+/// Приблизительный ориентир RAM одного Pocket (5 ONNX-сессий), МиБ — по
+/// замерам RSS docs/CPU_BATCH_WORKERS_RESEARCH.md (§4/§11) и M1-бенчмарка
+/// out/parallel_bench (P1W1 RSS 1091 МБ FP32; P2W2 — 3717 МБ ≤ 4×1100,
+/// т.е. ориентир с запасом покрывает и накладные расходы процессов/IPC).
+/// Это оценка «с запасом» для предупреждения, НЕ фактическая потребность в
+/// физической памяти (G6.9: phys_footprint ≈0.37–0.43 ГиБ на Pocket).
 pub const RAM_PER_POCKET_FP32_MB: u64 = 1100;
 /// То же для INT8-графов (main/flow/decoder квантованные).
 pub const RAM_PER_POCKET_INT8_MB: u64 = 700;
-/// Минимальный резерв RAM для GUI, ОС и сопутствующих операций
-/// (ffmpeg-энкодер, буферы), МиБ. Значение существующего механизма
-/// (ram_limit_workers, G6.6) — сохранено без изменений.
+/// Резерв в оценке потребности для GUI, ОС и сопутствующих операций
+/// (ffmpeg-энкодер, буферы), МиБ. Приблизительный ориентир (значение
+/// существовавшего механизма ram_limit_workers, G6.6), не доказательство
+/// покрытия ошибки оценки.
 pub const RAM_RESERVE_MB: u64 = 1500;
-/// Документированный консервативный fallback, когда установить объём
-/// памяти не удалось вовсе: считаем доступными 4 ГиБ (хватает на 1–2
-/// Pocket). Отсутствие информации НЕ трактуется как неограниченная память.
-pub const RAM_ASSUMED_AVAILABLE_MB: u64 = 4096;
 
-/// RAM одного Pocket по точности графов, МиБ (единый источник для GUI,
-/// настроек и конвейера).
+/// Ориентир RAM одного Pocket по точности графов, МиБ (единый источник для
+/// GUI, настроек и конвейера).
 pub fn ram_per_pocket_mb(precision: ModelPrecision) -> u64 {
     match precision {
         ModelPrecision::Fp32 => RAM_PER_POCKET_FP32_MB,
@@ -86,14 +96,20 @@ pub struct HardwareCapabilities {
     pub logical_cpus: u32,
     /// Полный объём физической памяти, МиБ (None — определить не удалось).
     pub total_ram_mb: Option<u64>,
-    /// Оценка доступной памяти, МиБ (None — определить не удалось;
-    /// вызовы должны применять `conservative_available_mb`). Это
-    /// ЭВРИСТИКА (см. `estimate_available_mb_pure`), не гарантия.
+    /// Эвристическая оценка доступной памяти, МиБ (None — системный API не
+    /// ответил, доступная память НЕИЗВЕСТНА; никакого fallback-числа вместо
+    /// замера — вызывающий код честно сообщает «неизвестно»). Это
+    /// ЭВРИСТИКА (см. `estimate_available_mb_pure`), не гарантия и не
+    /// условие запуска.
     pub available_ram_mb: Option<u64>,
     /// `free_count` НА МОМЕНТ ЗАМЕРА, МиБ — только диагностика «сколько
-    /// было свободно тогда»; НЕ гарантия будущего выделения. None — замер
-    /// не выполнялся (synthetic override/подставные caps/fallback).
+    /// было свободно тогда»; НЕ обещание будущего выделения. None — замер
+    /// не выполнялся (подставные caps/отказ API).
     pub free_at_measurement_mb: Option<u64>,
+    /// Давление памяти ОС (`kern.memorystatus_vm_pressure_level`) на момент
+    /// замера; `Unknown` — API не ответил (для подставных caps задаётся
+    /// явно через `with_pressure`).
+    pub pressure: MemoryPressure,
 }
 
 impl HardwareCapabilities {
@@ -112,39 +128,28 @@ impl HardwareCapabilities {
         Self::detect_inner(true)
     }
 
-    /// Production: статические поля из кэша, RAM — из кэша (TTL) или свежая.
+    /// Production: статические поля из кэша, RAM/давление — из кэша (TTL)
+    /// или свежий замер. Никаких внешних подмен оценки: пользовательский
+    /// запуск видит только реальные системные API (диагностическое
+    /// переопределение `SHTORM_GUI_RAM_ASSUME_MB` удалено вместе с жёстким
+    /// допуском — synthetic caps существуют только в тестах).
     #[cfg(not(test))]
     fn detect_inner(fresh: bool) -> Self {
-        // Диагностическое переопределение (только production-сборка; в
-        // тестах используется инъекция caps — R9: никаких process-global
-        // переменных, влияющих на параллельные тесты).
-        if let Some(assumed) = assumed_available_ram_mb() {
-            let mut caps = Self {
-                logical_cpus: logical_cpus(),
-                total_ram_mb: total_ram_mb(),
-                available_ram_mb: Some(assumed),
-                // Подмена — синтетическая оценка; гарантированной части нет.
-                free_at_measurement_mb: None,
-            };
-            if caps.total_ram_mb.is_none_or(|t| t < assumed) {
-                caps.total_ram_mb = Some(assumed);
-            }
-            return caps;
-        }
-        let (available, free_at_measurement) = available_ram_mb_cached(fresh);
+        let (available, free_at_measurement, pressure) = available_ram_mb_cached(fresh);
         Self {
             logical_cpus: logical_cpus(),
             total_ram_mb: total_ram_mb(),
             available_ram_mb: available,
             free_at_measurement_mb: free_at_measurement,
+            pressure,
         }
     }
 
     /// Тестовая сборка крейта: детерминированные характеристики по
-    /// умолчанию (N=8, 16 ГиБ) — production-пути не зависят от текущей
-    /// загрузки машины. Сценарии с другой RAM/ядрами задаются ЯВНОЙ
-    /// инъекцией (`with_injected_caps`), а не переменной окружения:
-    /// process-global env наблюдали параллельные тесты (R9).
+    /// умолчанию (N=8, 16 ГиБ, давление Normal) — production-пути не зависят
+    /// от текущей загрузки машины. Сценарии с другой RAM/ядрами/давлением
+    /// задаются ЯВНОЙ инъекцией (`with_injected_caps`), а не переменной
+    /// окружения: process-global env наблюдали параллельные тесты (R9).
     #[cfg(test)]
     fn detect_inner(fresh: bool) -> Self {
         if let Some(caps) = injected_caps() {
@@ -154,12 +159,13 @@ impl HardwareCapabilities {
         // ведут себя как production (кэш TTL / свежий замер). Устанавливается
         // thread-local guard-ом, не process-global env.
         if real_measurement_enabled() {
-            let (available, free_at_measurement) = available_ram_mb_cached(fresh);
+            let (available, free_at_measurement, pressure) = available_ram_mb_cached(fresh);
             return Self {
                 logical_cpus: logical_cpus(),
                 total_ram_mb: total_ram_mb(),
                 available_ram_mb: available,
                 free_at_measurement_mb: free_at_measurement,
+                pressure,
             };
         }
         let _ = fresh; // детерминированные значения — кэш не нужен
@@ -169,11 +175,14 @@ impl HardwareCapabilities {
             available_ram_mb: Some(TEST_DEFAULT_RAM_MB),
             // Тестовые константы — не замер: свободная часть неизвестна.
             free_at_measurement_mb: None,
+            pressure: MemoryPressure::Normal,
         }
     }
 
     /// Подставные характеристики для тестов логики (ТЗ §11.1: без
-    /// физического доступа к каждому процессору Apple Silicon).
+    /// физического доступа к каждому процессору Apple Silicon). Давление
+    /// по умолчанию Normal — «здоровая» машина с указанной доступной
+    /// памятью; сценарии Warning/Critical задаются `with_pressure`.
     pub fn new(
         logical_cpus: u32,
         total_ram_mb: Option<u64>,
@@ -184,9 +193,16 @@ impl HardwareCapabilities {
             total_ram_mb,
             available_ram_mb,
             // Для подставных caps замера не было: свободная часть неизвестна
-            // (никаких выдуманных «гарантированных» чисел).
+            // (никаких выдуманных чисел).
             free_at_measurement_mb: None,
+            pressure: MemoryPressure::Normal,
         }
+    }
+
+    /// Тестовый конструктор: та же машина с указанным давлением памяти ОС.
+    pub fn with_pressure(mut self, pressure: MemoryPressure) -> Self {
+        self.pressure = pressure;
+        self
     }
 
     /// Жёсткий потолок процессов: P ≤ N (минимум 1, если ядро одно).
@@ -203,18 +219,6 @@ impl HardwareCapabilities {
         (self.max_processes() / p)
             .max(1)
             .min(MAX_IPC_WORKERS as u32)
-    }
-
-    /// Консервативная оценка доступной RAM, когда системный API не дал
-    /// ответа: МИНИМУМ из половины установленного объёма и фиксированного
-    /// потолка 4 ГиБ (R3: «половина установленной» на 64-ГиБ машине под
-    /// нагрузкой — 32 ГиБ — не консервативна). При полном отсутствии
-    /// информации — та же константа. Отсутствие оценки НИКОГДА не
-    /// трактуется как неограниченная память.
-    pub fn conservative_available_mb(&self) -> u64 {
-        self.total_ram_mb
-            .map(|t| (t / 2).min(RAM_ASSUMED_AVAILABLE_MB))
-            .unwrap_or(RAM_ASSUMED_AVAILABLE_MB)
     }
 }
 
@@ -302,22 +306,6 @@ fn logical_cpus() -> u32 {
     })
 }
 
-/// Диагностическое переопределение оценки доступной RAM (МиБ) через
-/// `SHTORM_GUI_RAM_ASSUME_MB` — только production-сборка (ручная
-/// диагностика допуска); некорректное/неположительное значение
-/// игнорируется.
-#[cfg(not(test))]
-fn assumed_available_ram_mb() -> Option<u64> {
-    parse_assumed_ram_mb(&std::env::var("SHTORM_GUI_RAM_ASSUME_MB").ok()?)
-}
-
-/// Чистый разбор значения переопределения (пробелы вокруг допустимы;
-/// ноль и мусор игнорируются).
-#[cfg_attr(test, allow(dead_code))]
-fn parse_assumed_ram_mb(raw: &str) -> Option<u64> {
-    raw.trim().parse::<u64>().ok().filter(|v| *v > 0)
-}
-
 /// Детерминированные характеристики юнит-тестов крейта (cfg(test)):
 /// N=8 и 16 ГиБ RAM — типовая машина разработки; тесты, которым нужны
 /// другие значения, используют `with_injected_caps`/`HardwareCapabilities::new`.
@@ -373,7 +361,6 @@ pub enum MemoryPressure {
     Critical,
     Unknown,
 }
-
 /// Снимок счётчиков памяти (чистые данные для модели — инъекционно
 /// тестируется без системных API).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,8 +412,8 @@ pub fn file_inactive_upper_bound_pages(s: &MemorySnapshot) -> u64 {
 ///
 /// На реальной загруженной машине граница часто равна 0 (anonymous
 /// доминируют) — поэтому как оценка ДОСТУПНОГО она не используется:
-/// допуск отвергал бы почти всё. Она документирует предел знания и
-/// проверяется тестами (эвристика не выдаётся за нижнюю границу).
+/// такая оценка была бы бесполезно низкой. Она документирует предел знания
+/// и проверяется тестами (эвристика не выдаётся за нижнюю границу).
 pub fn file_inactive_lower_bound_pages(s: &MemorySnapshot) -> u64 {
     let by_internal = s.inactive_pages.saturating_sub(s.internal_pages);
     let non_inactive = s
@@ -437,16 +424,14 @@ pub fn file_inactive_lower_bound_pages(s: &MemorySnapshot) -> u64 {
     by_internal.max(by_external)
 }
 
-/// Доля ВЕРХНЕЙ границы file-backed inactive, принимаемая за доступную:
-/// Normal — 1/2, Warning — 1/4. Это явно ограниченная эвристика: истинное
-/// пересечение неизвестно и лежит в [lower, upper]; максимальная ошибка
-/// (переоценка) равна самому кредиту, т.е. ≤ upper/2 (Normal) и ≤ upper/4
-/// (Warning). Резерв 1500 МиБ НЕ является доказательством покрытия этой
-/// ошибки — он покрывает лишь типичную погрешность/потребление GUI.
+/// Доля ВЕРХНЕЙ границы file-backed inactive, принимаемая за доступную
+/// (оценка v4, калибровка G6.9): Normal — целиком (U), Warning — U/4,
+/// Critical/Unknown — 0. Это ограниченная эвристика для ДИАГНОСТИЧЕСКОЙ
+/// оценки: истинное пересечение неизвестно и лежит в [lower, upper];
+/// максимальная ошибка (переоценка) равна самому кредиту. Резерв 1500 МиБ
+/// НЕ является доказательством покрытия этой ошибки. На оценку больше нет
+/// завязано никакого запрета запуска (RAM ADVISORY HOTFIX).
 fn file_inactive_credit_pages(s: &MemorySnapshot) -> u64 {
-    // v4: Normal — полный U (калибровка G6.9); Warning — U/4;
-    // Critical/Unknown — 0. Дальнейшее повышение кредита запрещено без
-    // отдельного согласования.
     let divisor = match s.pressure {
         MemoryPressure::Normal => 1,
         MemoryPressure::Warning => 4,
@@ -455,11 +440,12 @@ fn file_inactive_credit_pages(s: &MemorySnapshot) -> u64 {
     file_inactive_upper_bound_pages(s) / divisor
 }
 
-/// Оценка доступной RAM (R2/R3, B1):
-/// 1) `free_count` — ГАРАНТИРОВАННО доступно немедленно (speculative уже
-///    входит в free_count — SDK mach/vm_statistics.h);
+/// Эвристическая оценка доступной RAM (R2/R3, B1; v4 — G6.9):
+/// 1) `free_count` — свободные страницы НА МОМЕНТ ЗАМЕРА (speculative уже
+///    входит в free_count — SDK mach/vm_statistics.h); это не обещание
+///    будущего выделения;
 /// 2) file-backed inactive — доля верхней границы
-///    `U = min(inactive, external)`: v4 — U при Normal, U/4 при Warning;
+///    `U = min(inactive, external)`: U при Normal, U/4 при Warning;
 ///    распределение очередей по типам страниц SDK/XNU не отдаёт, поэтому
 ///    это эвристика с явной границей ошибки (не хуже кредита), а не
 ///    фактическое пересечение; dirty file-backed могут требовать writeback;
@@ -469,18 +455,17 @@ fn file_inactive_credit_pages(s: &MemorySnapshot) -> u64 {
 ///    снимается ТОЛЬКО для диагностики (в сумме и guard-е не участвует);
 /// 4) `purgeable_count` не добавляется (резидентные страницы уже в
 ///    active/inactive — прежняя формула считала их дважды, R2);
-/// 5) давление (G6.9 v4): Normal — кредит U целиком (прагматическая
-///    калибровка по согласованию ревью; U — верхняя граница, не гарантия);
-///    Warning — U/4; Critical/Unknown — только free; оценка ограничена
-///    физическим total RAM (cap_available_mb);
+/// 5) давление: Normal — кредит U целиком (U — верхняя граница, не
+///    гарантия); Warning — U/4; Critical/Unknown — только free; оценка
+///    ограничена физическим total RAM (cap_available_mb);
 /// 6) speculative не складывается; compressor не считается доступным.
 ///
-/// Оценка — НЕ гарантия отсутствия OOM и не доказанная нижняя граница:
-/// возможны и переоценка (если inactive в основном anonymous/dirty), и
-/// недооценка (file-backed inactive больше кредита). Границы: истинное
-/// file-backed inactive ∈ [lower_bound, upper_bound] (функции выше),
-/// ошибка эвристики ≤ кредита. Резерв `RAM_RESERVE_MB` — типичный запас,
-/// не доказательство.
+/// Известное ограничение (причина RAM ADVISORY HOTFIX): при обычной фоновой
+/// нагрузке macOS держит `free` около нуля, а U ограничен числом
+/// file-backed страниц (страницы anonymous в компрессоре не кредитуются),
+/// поэтому оценка систематически НИЖЕ памяти, реально доступной новому
+/// процессу. Оценка — приблизительный ориентир для предупреждения и
+/// сравнения, не измерение «помещается/не помещается».
 pub fn estimate_available_mb_pure(s: &MemorySnapshot) -> u64 {
     let to_mb = |pages: u64| pages.saturating_mul(s.page_size) / (1024 * 1024);
     let free = to_mb(s.free_pages);
@@ -496,18 +481,18 @@ pub fn cap_available_mb(available: u64, total: Option<u64>) -> u64 {
     }
 }
 
-/// `free_count` на момент замера, МиБ — только диагностика (не гарантия
-/// будущего выделения, не admission).
+/// `free_count` на момент замера, МиБ — только диагностика (не обещание
+/// будущего выделения).
 pub fn free_at_measurement_mb(s: &MemorySnapshot) -> u64 {
     s.free_pages
         .saturating_mul(s.page_size)
         .saturating_div(1024 * 1024)
 }
 
-/// Свежие оценки RAM, МиБ (без кэша): (эвристическая доступная,
-/// гарантированно свободная `free_count`). Обе — из ОДНОГО снимка.
+/// Тройка свежих данных о RAM (без кэша): (эвристическая оценка доступной,
+/// `free_count` на момент замера, давление памяти). Все — из ОДНОГО снимка.
 #[cfg(target_os = "macos")]
-fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
+fn measure_memory_mb() -> (Option<u64>, Option<u64>, MemoryPressure) {
     match memory_snapshot() {
         Some(s) => (
             Some(cap_available_mb(
@@ -515,8 +500,9 @@ fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
                 total_ram_mb(),
             )),
             Some(free_at_measurement_mb(&s)),
+            s.pressure,
         ),
-        None => (None, None),
+        None => (None, None, MemoryPressure::Unknown),
     }
 }
 
@@ -575,7 +561,7 @@ fn memory_snapshot() -> Option<MemorySnapshot> {
 }
 
 /// `kern.memorystatus_vm_pressure_level` → давление; ошибка API — None
-/// (модель трактует неизвестное давление как Critical: только free).
+/// (модель трактует неизвестное давление как Unknown: только free).
 #[cfg(target_os = "macos")]
 fn memory_pressure_level() -> Option<MemoryPressure> {
     let mut level: libc::c_int = 0;
@@ -629,25 +615,26 @@ fn swap_usage_mb() -> Option<(u64, u64)> {
 /// `fresh` — принудительное измерение перед запуском задания (B2: real-тесты
 /// используют этот же путь через `with_real_measurement`, поэтому снимок
 /// НЕ замораживается на весь цикл — detect_fresh всегда измеряет заново).
-fn available_ram_mb_cached(fresh: bool) -> (Option<u64>, Option<u64>) {
+fn available_ram_mb_cached(fresh: bool) -> (Option<u64>, Option<u64>, MemoryPressure) {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     const TTL: Duration = Duration::from_millis(1500);
-    type RamCache = Mutex<Option<(Instant, Option<u64>, Option<u64>)>>;
+    type RamSample = (Option<u64>, Option<u64>, MemoryPressure);
+    type RamCache = Mutex<Option<(Instant, RamSample)>>;
     static CACHE: OnceLock<RamCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if !fresh {
         if let Ok(g) = cache.lock() {
-            if let Some((at, available, guaranteed)) = *g {
+            if let Some((at, sample)) = *g {
                 if at.elapsed() < TTL {
-                    return (available, guaranteed);
+                    return sample;
                 }
             }
         }
     }
     let measured = measure_memory_mb();
     if let Ok(mut g) = cache.lock() {
-        *g = Some((Instant::now(), measured.0, measured.1));
+        *g = Some((Instant::now(), measured));
     }
     measured
 }
@@ -659,18 +646,19 @@ fn total_ram_mb() -> Option<u64> {
     *CACHE.get_or_init(|| global_memory_status().map(|st| st.ullTotalPhys / (1024 * 1024)))
 }
 
-/// Оценки RAM, МиБ (Windows — ullAvailPhys; прежний механизм G6.6
-/// сохранён: это уже системная оценка доступного). Отдельного «free-only»
-/// счётчика Windows не даёт — гарантированная часть равна той же оценке.
+/// Данные о RAM (Windows — ullAvailPhys; прежний механизм G6.6 сохранён:
+/// это уже системная оценка доступного). Отдельного «free-only» счётчика
+/// Windows не даёт — свободная часть равна той же оценке; уровня давления
+/// в этом API нет.
 #[cfg(windows)]
-fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
+fn measure_memory_mb() -> (Option<u64>, Option<u64>, MemoryPressure) {
     let available = global_memory_status().map(|st| {
         cap_available_mb(
             st.ullAvailPhys / (1024 * 1024),
             Some(st.ullTotalPhys / (1024 * 1024)),
         )
     });
-    (available, available)
+    (available, available, MemoryPressure::Unknown)
 }
 
 #[cfg(windows)]
@@ -681,16 +669,16 @@ fn global_memory_status() -> Option<windows_sys::Win32::System::SystemInformatio
     (unsafe { GlobalMemoryStatusEx(&mut st) } != 0).then_some(st)
 }
 
-/// Нераспознанная платформа: объём неизвестен → вызывающий код применяет
-/// документированный консервативный fallback (не «бесконечная память»).
+/// Нераспознанная платформа: объём и доступная память неизвестны —
+/// вызывающий код сообщает «неизвестно» (никаких выдуманных чисел).
 #[cfg(not(any(target_os = "macos", windows)))]
 fn total_ram_mb() -> Option<u64> {
     None
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn measure_memory_mb() -> (Option<u64>, Option<u64>) {
-    (None, None)
+fn measure_memory_mb() -> (Option<u64>, Option<u64>, MemoryPressure) {
+    (None, None, MemoryPressure::Unknown)
 }
 
 // ============================================================================
@@ -753,122 +741,198 @@ pub fn combo_ranges(cfg: &ParallelSettings, caps: &HardwareCapabilities) -> Para
 }
 
 // ============================================================================
-// 4. Оценка и допуск RAM
+// 4. Оценка RAM и предупреждение (advisory)
 // ============================================================================
 
-/// Требуемая RAM конфигурации БЕЗ резерва, МиБ: столько займут Pocket,
-/// которые реально будут загружены (P=1 → min(W, C); P>1 → все P×W —
-/// существующая семантика загрузки), по оценке на один Pocket выбранной
-/// точности. Накладные расходы процессов/IPC отдельным членом не нужны:
-/// оценка на Pocket (1100/700) измерена на P1W1 (весь процесс целиком) и
-/// консервативна при W>1 и P>1 (M1: P2W2 RSS 3717 МБ ≤ 4×1100).
+/// Оценка потребности конфигурации в RAM БЕЗ резерва, МиБ: столько
+/// «займут» Pocket, которые реально будут загружены (P=1 → min(W, C);
+/// P>1 → все P×W — существующая семантика загрузки), по приблизительному
+/// ориентиру на один Pocket выбранной точности. Накладные расходы
+/// процессов/IPC отдельным членом не нужны: ориентир на Pocket (1100/700)
+/// получен на P1W1 (весь процесс целиком) и с запасом покрывает W>1 и P>1
+/// (M1: P2W2 RSS 3717 МБ ≤ 4×1100).
 pub fn estimate_ram_required_mb(cfg: &ParallelSettings, precision: ModelPrecision) -> u64 {
     let pockets = cfg.planned_pockets() as u64;
     pockets.saturating_mul(ram_per_pocket_mb(precision))
 }
 
-/// Итог проверки RAM конфигурации (ТЗ §5.4–5.5, B1). Жёсткое условие
-/// допуска: `required ≤ available`, где required включает резерв
-/// (GUI/ОС/звукокодирование), а available — ЭВРИСТИЧЕСКАЯ оценка (см.
-/// `estimate_available_mb_pure`); `free_at_measurement_mb` — `free_count`
-/// на момент замера (диагностика, НЕ гарантия будущего выделения; None,
-/// если замера не было). Оценка не является гарантией отсутствия OOM;
-/// резерв не является доказательством покрытия ошибки эвристики; перед
-/// запуском выполняется свежий замер.
+/// Ориентировочная оценка RAM конфигурации — ДИАГНОСТИКА и основа
+/// предупреждения, а не условие запуска (RAM ADVISORY HOTFIX, PR №3).
+/// Сравниваются две приблизительные величины: «потребность с запасом»
+/// (загружаемые Pocket × ориентир + резерв) и эвристическая оценка
+/// доступной памяти. Ни одна из них не является фактической потребностью в
+/// физической памяти или обещанием выделения; результат никогда не
+/// запрещает запуск и не подменяет настройки.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RamAdmission {
-    /// Проходит ли конфигурация по RAM (жёсткое условие запуска).
-    pub fits: bool,
-    /// Требуемая RAM вместе с резервом, МиБ.
+pub struct RamAssessment {
+    /// Оценка потребности с запасом, МиБ (загружаемые Pocket × ориентир
+    /// точности + резерв).
     pub required_mb: u64,
-    /// Эвристическая оценка доступной RAM, МиБ.
-    pub available_mb: u64,
-    /// `free_count` на момент замера, МиБ — диагностика, не гарантия;
-    /// None — замера не было (fallback/подмена/synthetic caps).
+    /// Эвристическая оценка доступной RAM, МиБ; None — системный API не
+    /// ответил, доступная память НЕИЗВЕСТНА (fallback-число не подставляется).
+    pub available_mb: Option<u64>,
+    /// `free_count` на момент замера, МиБ — диагностика; None — замера не было.
     pub free_at_measurement_mb: Option<u64>,
-    /// true — доступная RAM получена системным API; false — консервативный
-    /// fallback (в GUI отображается пояснением, запуску не мешает).
-    pub measured: bool,
+    /// Давление памяти ОС на момент замера.
+    pub pressure: MemoryPressure,
+    /// Оценка потребности с запасом не превышает оценку доступной (обе
+    /// известны). При неизвестной доступной памяти — false: оценить нельзя.
+    pub fits_estimate: bool,
 }
 
-/// Проверка допуска конфигурации по RAM на заданных характеристиках.
-pub fn ram_admission(
+/// Оценить RAM конфигурации на заданных характеристиках (чистая функция).
+pub fn assess_ram(
     cfg: &ParallelSettings,
     caps: &HardwareCapabilities,
     precision: ModelPrecision,
-) -> RamAdmission {
+) -> RamAssessment {
     let required = estimate_ram_required_mb(cfg, precision).saturating_add(RAM_RESERVE_MB);
-    let (available, free_at_measurement, measured) = match caps.available_ram_mb {
-        // Admission не меняется: free-часть — только диагностика.
-        Some(v) => (v, caps.free_at_measurement_mb.map(|f| f.min(v)), true),
-        None => {
-            // Fallback: замера не было — свободная часть НЕИЗВЕСТНА
-            // (не выдаём fallback за «гарантированно свободно»).
-            (caps.conservative_available_mb(), None, false)
-        }
-    };
-    RamAdmission {
-        fits: available >= required,
+    // free-часть — только диагностика и не превышает оценку доступной.
+    let available = caps.available_ram_mb;
+    RamAssessment {
         required_mb: required,
         available_mb: available,
-        free_at_measurement_mb: free_at_measurement,
-        measured,
+        free_at_measurement_mb: caps
+            .free_at_measurement_mb
+            .zip(available)
+            .map(|(free, v)| free.min(v)),
+        pressure: caps.pressure,
+        fits_estimate: available.is_some_and(|v| v >= required),
     }
 }
 
-impl RamAdmission {
-    /// Строка для информационной строки GUI: «оценка» и «свободно на момент
-    /// замера» раздельно; при отсутствии замера свободная часть НЕ
-    /// показывается числом.
-    pub fn short_line(&self) -> String {
-        let avail = format_gb(self.available_mb);
-        let required = format_gb(self.required_mb);
-        match (self.measured, self.free_at_measurement_mb) {
-            (true, Some(free)) => format!(
-                "RAM ≈ {avail} (оценка; свободно на момент замера {}) · требуется ≈ {required}",
-                format_gb(free)
+/// Уровень предупреждения о RAM. Никогда не запрещает запуск валидного
+/// задания: пользователь видит риск и сам нажимает «Запустить».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RamAdvisoryLevel {
+    /// Оснований для предупреждения нет: оценка потребности вписывается в
+    /// оценку доступной, давление Normal (или не измерено).
+    None,
+    /// Возможна нехватка памяти: вероятны замедление и подкачка (swap),
+    /// возможны сбои выделения памяти; либо оценка потребности превышает
+    /// оценку доступной, либо доступная неизвестна, либо система сообщает
+    /// о давлении (warning).
+    Warning,
+    /// Система сообщает о КРИТИЧЕСКОМ давлении памяти — заметное
+    /// предупреждение до запуска; высокий риск замедления, swap и
+    /// аварийного завершения.
+    Critical,
+}
+
+/// Предупреждение о RAM до запуска (advisory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamAdvisory {
+    pub level: RamAdvisoryLevel,
+    /// Короткая русская диагностика с обеими оценками и явным заявлением,
+    /// что запуск не запрещён.
+    pub message: String,
+}
+
+impl MemoryPressure {
+    /// Краткая подпись давления для диагностики.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+            Self::Unknown => "неизвестно",
+        }
+    }
+}
+
+impl RamAssessment {
+    /// Уровень предупреждения по оценке и давлению:
+    /// Critical — давление критическое; Warning — давление warning, оценка
+    /// потребности превышает оценку доступной или доступная неизвестна;
+    /// None — оценка вписывается и давление не warning.
+    pub fn advisory_level(&self) -> RamAdvisoryLevel {
+        match self.pressure {
+            MemoryPressure::Critical => RamAdvisoryLevel::Critical,
+            MemoryPressure::Warning => RamAdvisoryLevel::Warning,
+            MemoryPressure::Normal | MemoryPressure::Unknown => {
+                if self.fits_estimate {
+                    RamAdvisoryLevel::None
+                } else {
+                    RamAdvisoryLevel::Warning
+                }
+            }
+        }
+    }
+
+    /// Предупреждение (`None` — оснований нет). Не запрещает запуск.
+    pub fn advisory(&self) -> Option<RamAdvisory> {
+        let level = self.advisory_level();
+        if level == RamAdvisoryLevel::None {
+            return None;
+        }
+        let estimates = match self.available_mb {
+            Some(avail) => format!(
+                "Оценка потребности с запасом: {}; оценка доступной: {}; возможна нехватка \
+                 памяти — вероятны замедление и подкачка (swap), возможны сбои выделения \
+                 памяти; синтез будет запущен с выбранными параметрами",
+                format_gb(self.required_mb),
+                format_gb(avail)
             ),
-            (true, None) => format!(
-                "RAM ≈ {avail} (оценка; свободная часть не измерялась) · требуется ≈ {required}"
+            None => format!(
+                "Оценка потребности с запасом: {}; оценка доступной памяти неизвестна \
+                 (системный API не ответил); возможна нехватка памяти — вероятны \
+                 замедление и подкачка (swap), возможны сбои выделения памяти; синтез будет \
+                 запущен с выбранными параметрами",
+                format_gb(self.required_mb)
             ),
-            (false, _) => format!(
-                "RAM ≈ {avail} (консервативная оценка, системный API не ответил; свободная часть неизвестна) · требуется ≈ {required}"
+        };
+        let message = match level {
+            RamAdvisoryLevel::Critical => format!(
+                "Внимание — критическая нехватка оперативной памяти (сообщение системы): \
+                 высокий риск сильного замедления, подкачки (swap) и аварийного завершения. \
+                 {estimates}"
+            ),
+            RamAdvisoryLevel::Warning if self.pressure == MemoryPressure::Warning => {
+                format!("Давление памяти: система сообщает о нехватке (warning). {estimates}")
+            }
+            RamAdvisoryLevel::Warning => estimates,
+            RamAdvisoryLevel::None => unreachable!("обработано выше"),
+        };
+        Some(RamAdvisory { level, message })
+    }
+
+    /// Компактная строка обеих оценок для краткого предупреждения в GUI
+    /// (однострочный бейдж у кнопки запуска; полный текст — `advisory`).
+    pub fn compact_line(&self) -> String {
+        match self.available_mb {
+            Some(avail) => format!(
+                "оценка потребности с запасом {} · доступной {}",
+                format_gb(self.required_mb),
+                format_gb(avail)
+            ),
+            None => format!(
+                "оценка потребности с запасом {} · доступная память неизвестна",
+                format_gb(self.required_mb)
             ),
         }
     }
 
-    /// Полное сообщение при отказе запуска (ТЗ §5.5: сообщить требуемый и
-    /// оценочный доступный объём, предложить уменьшить число Pocket).
-    pub fn refusal_message(&self, cfg: &ParallelSettings, precision: ModelPrecision) -> String {
-        let per = ram_per_pocket_mb(precision);
-        let loaded = cfg.planned_pockets();
-        let base = format!(
-            "Недостаточно оперативной памяти для этой конфигурации: требуется \
-             ≈ {} ({} загружаемых Pocket × {} МиБ + резерв {} МиБ), доступно ≈ {}. \
-             Уменьшите количество экземпляров Pocket (сейчас P×W = {}, загружаться \
-             будет {}) или выберите модель INT8 (≈ {} МиБ на Pocket). \
-             Настройки сохранены без изменений",
-            format_gb(self.required_mb),
-            loaded,
-            per,
-            RAM_RESERVE_MB,
-            format_gb(self.available_mb),
-            cfg.total_pockets(),
-            loaded,
-            RAM_PER_POCKET_INT8_MB,
-        );
-        let tail = match self.free_at_measurement_mb {
-            Some(free) => format!(
-                ". Оценка доступной RAM — консервативная эвристика; свободно на момент \
-                 замера ≈ {} — это не гарантия будущего выделения, резерв не является \
-                 доказательством покрытия ошибки оценки",
+    /// Строка для информационной строки GUI и журнала запуска: обе оценки
+    /// названы оценками; при отсутствии замера доступная память честно
+    /// называется неизвестной (никакого числа вместо замера).
+    pub fn short_line(&self) -> String {
+        let required = format_gb(self.required_mb);
+        match (self.available_mb, self.free_at_measurement_mb) {
+            (Some(avail), Some(free)) => format!(
+                "RAM ≈ {} (оценка доступной; свободно на момент замера {}) · потребность с \
+                 запасом ≈ {required}",
+                format_gb(avail),
                 format_gb(free)
             ),
-            None => ". Оценка доступной RAM — консервативная эвристика; свободная часть \
-                     не измерялась, резерв не является доказательством покрытия ошибки оценки"
-                .to_string(),
-        };
-        base + &tail
+            (Some(avail), None) => format!(
+                "RAM ≈ {} (оценка доступной) · потребность с запасом ≈ {required}",
+                format_gb(avail)
+            ),
+            (None, _) => format!(
+                "RAM: доступная память неизвестна (системный API не ответил) · потребность с \
+                 запасом ≈ {required}"
+            ),
+        }
     }
 }
 
@@ -883,8 +947,8 @@ pub fn format_gb(mb: u64) -> String {
 // ============================================================================
 
 /// Сводная проверка конфигурации: жёсткие CPU-инварианты, вычислительный
-/// бюджет и допуск RAM. Одна и та же структура используется блоком GUI и
-/// запуском одиночного/пакетного синтеза.
+/// бюджет и оценка RAM (диагностика/предупреждение). Одна и та же структура
+/// используется блоком GUI и запуском одиночного/пакетного синтеза.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParallelValidation {
     /// Конфигурация проходит жёсткие CPU-инварианты (P/W/C/T против N).
@@ -897,8 +961,9 @@ pub struct ParallelValidation {
     pub budget_exceeds_cores: bool,
     /// Pocket, которые будут реально загружены (P=1 → min(W, C); P>1 → P×W).
     pub planned_pockets: u32,
-    /// Допуск RAM (жёсткое условие запуска; в GUI — предупреждение).
-    pub ram: RamAdmission,
+    /// Оценка RAM — приблизительные ориентиры и предупреждение (advisory),
+    /// НЕ условие запуска.
+    pub ram: RamAssessment,
 }
 
 /// Сводная валидация конфигурации на заданных характеристиках.
@@ -913,7 +978,7 @@ pub fn validate(
         budget_exceeds_cores: cpu_budget > caps.max_processes() as u64,
         cpu_budget,
         planned_pockets: cfg.planned_pockets(),
-        ram: ram_admission(cfg, caps, precision),
+        ram: assess_ram(cfg, caps, precision),
     }
 }
 
@@ -1145,17 +1210,19 @@ mod tests {
         // P=2, W=4, C=2 → 8×1100 = 8800
         let req = estimate_ram_required_mb(&ps(2, 4, 2, 4), FP32);
         assert_eq!(req, 8 * 1100);
-        // INT8 легче ровно на оценку точности
+        // INT8 легче ровно на ориентир точности
         assert_eq!(estimate_ram_required_mb(&ps(2, 4, 2, 4), INT8), 8 * 700);
-        // резерв входит в требуемое при проверке допуска
-        let adm = ram_admission(&ps(2, 4, 2, 4), &m8, FP32);
-        assert_eq!(adm.required_mb, 8 * 1100 + RAM_RESERVE_MB);
-        assert!(adm.fits && adm.measured);
+        // резерв входит в оценку потребности с запасом
+        let asm = assess_ram(&ps(2, 4, 2, 4), &m8, FP32);
+        assert_eq!(asm.required_mb, 8 * 1100 + RAM_RESERVE_MB);
+        assert!(asm.fits_estimate && asm.available_mb.is_some());
+        assert_eq!(asm.advisory_level(), RamAdvisoryLevel::None);
     }
 
-    /// Матрица ТЗ §11.1: CPU/RAM × FP32/INT8 — допуск и отказ.
+    /// Матрица ТЗ §11.1: CPU/RAM × FP32/INT8 — арифметика оценки
+    /// потребности с запасом (fits_estimate) на разных машинах.
     #[test]
-    fn ram_admission_matrix() {
+    fn ram_estimate_matrix() {
         // (ядра, RAM ГБ): 8/8, 8/16, 10/16, 10/24, 15/24, 18/48, 32/128, 64/256
         let machines = [
             (8u32, 8u64),
@@ -1169,8 +1236,7 @@ mod tests {
         ];
         for (n, ram_gb) in machines {
             let total = ram_gb * 1024;
-            // доступно вся установленная (наихудший для проверки пределов не нужен
-            // — нехватка отдельно ниже); проверяем максимальные конфигурации
+            // доступно вся установленная; проверяем максимальные конфигурации
             let big = HardwareCapabilities::new(n, Some(total), Some(total));
             for precision in [FP32, INT8] {
                 // максимум Pocket = N; C=T=1 — минимальный бюджет
@@ -1178,11 +1244,14 @@ mod tests {
                 let mut clamped = max_cfg;
                 clamp_to_hardware(&mut clamped, &big);
                 assert!(is_within_cpu_limits(&clamped, &big));
-                let adm = ram_admission(&clamped, &big, precision);
+                let asm = assess_ram(&clamped, &big, precision);
                 let per = ram_per_pocket_mb(precision);
-                assert_eq!(adm.required_mb, n as u64 * per + RAM_RESERVE_MB);
+                assert_eq!(asm.required_mb, n as u64 * per + RAM_RESERVE_MB);
                 let expect_fits = total >= n as u64 * per + RAM_RESERVE_MB;
-                assert_eq!(adm.fits, expect_fits, "N={n} RAM={ram_gb}ГБ {precision:?}");
+                assert_eq!(
+                    asm.fits_estimate, expect_fits,
+                    "N={n} RAM={ram_gb}ГБ {precision:?}"
+                );
                 // допустим и симметричный однопроцессный вариант
                 let one = ps(1, n, n, 1);
                 let mut cl = one;
@@ -1191,87 +1260,246 @@ mod tests {
                 assert_eq!(cl.planned_pockets(), n);
             }
         }
-        // 8 ГБ FP32 на максимуме (8 Pocket) не помещается: 8×1100+1500=10300
+        // 8 ГБ FP32 на максимуме (8 Pocket): 8×1100+1500=10300 > 8192
         let m = caps(8, 8 * 1024, 8 * 1024);
         let mut cfg = ps(8, 1, 8, 1);
         clamp_to_hardware(&mut cfg, &m);
-        let adm = ram_admission(&cfg, &m, FP32);
-        assert!(!adm.fits, "8×FP32 + резерв > 8 ГБ");
-        assert_eq!(adm.required_mb, 10_300);
-        // …но INT8: 8×700+1500=7100 ≤ 8192 — помещается
-        assert!(ram_admission(&cfg, &m, INT8).fits);
+        let asm = assess_ram(&cfg, &m, FP32);
+        assert!(!asm.fits_estimate, "8×FP32 + резерв > 8 ГБ");
+        assert_eq!(asm.required_mb, 10_300);
+        // …но INT8: 8×700+1500=7100 ≤ 8192
+        assert!(assess_ram(&cfg, &m, INT8).fits_estimate);
         // …и FP32 с 5 Pocket: 5×1100+1500=7000 ≤ 8192
         let mut smaller = ps(5, 1, 5, 1);
         clamp_to_hardware(&mut smaller, &m);
-        assert!(ram_admission(&smaller, &m, FP32).fits);
+        assert!(assess_ram(&smaller, &m, FP32).fits_estimate);
     }
 
-    /// ТЗ §11.3: доступная RAM меньше установленной — конфигурации
-    /// отказываются по ДОСТУПНОЙ, а не по установленной; влияние резерва.
+    /// ТЗ §11.3: оценка сравнивается с ДОСТУПНОЙ, а не установленной;
+    /// влияние резерва; граница required == available.
     #[test]
-    fn ram_available_less_than_total_and_reserve_effect() {
-        // 16 ГБ установлено, свободно 4 ГБ: 3 Pocket FP32 (4800) не проходят
+    fn ram_estimate_uses_available_not_total_and_reserve_effect() {
+        // 16 ГБ установлено, оценка доступной 4 ГБ: 4 Pocket FP32 (5900) выше
         let busy = caps(8, 16 * 1024, 4 * 1024);
         let cfg = ps(2, 2, 4, 2); // 4×1100=4400, с резервом 5900 > 4096
-        assert!(!ram_admission(&cfg, &busy, FP32).fits);
-        // 2 Pocket (2200+1500=3700 ≤ 4096) — проходят
-        assert!(ram_admission(&ps(1, 2, 2, 2), &busy, FP32).fits);
-        // без резерва 4400 МиБ > 4096 МиБ всё равно не влезли бы: в этом
-        // сценарии отказ не «из-за резерва», а из-за самих Pocket
-        // точно на границе: required == available → допустимо (≥)
+        assert!(!assess_ram(&cfg, &busy, FP32).fits_estimate);
+        // 2 Pocket (2200+1500=3700 ≤ 4096) — вписывается
+        assert!(assess_ram(&ps(1, 2, 2, 2), &busy, FP32).fits_estimate);
+        // без резерва 4400 МиБ > 4096 МиБ всё равно выше: в этом сценарии
+        // превышение не «из-за резерва», а из-за самих Pocket
+        // точно на границе: required == available → вписывается (≥)
         let edge = caps(8, 16 * 1024, 2 * 1100 + RAM_RESERVE_MB);
-        assert!(ram_admission(&ps(1, 2, 2, 2), &edge, FP32).fits);
+        assert!(assess_ram(&ps(1, 2, 2, 2), &edge, FP32).fits_estimate);
         let below = caps(8, 16 * 1024, 2 * 1100 + RAM_RESERVE_MB - 1);
-        assert!(!ram_admission(&ps(1, 2, 2, 2), &below, FP32).fits);
+        assert!(!assess_ram(&ps(1, 2, 2, 2), &below, FP32).fits_estimate);
     }
 
-    /// ТЗ §5.5/§11.3 + R3: неизвестная доступная RAM — консервативный
-    /// fallback: МИНИМУМ из половины установленной и потолка 4 ГиБ (на
-    /// 64-ГиБ машине половина не консервативна); без объёма — та же
-    /// константа. Отсутствие информации не означает неограниченную память.
+    /// Неизвестная доступная RAM (системный API не ответил): честное
+    /// «неизвестно» — никакого fallback-числа вместо замера, оценка
+    /// вписываемости невозможна, предупреждение обязательно.
     #[test]
-    fn ram_unknown_uses_conservative_fallback() {
-        // доступной нет, установлено 16 ГБ → min(8 ГБ, 4 ГБ) = 4 ГБ
-        let half = HardwareCapabilities::new(8, Some(16 * 1024), None);
-        let adm = ram_admission(&ps(1, 2, 2, 4), &half, FP32);
-        assert!(!adm.measured);
-        assert_eq!(adm.available_mb, RAM_ASSUMED_AVAILABLE_MB);
-        assert_eq!(
-            adm.free_at_measurement_mb, None,
-            "fallback: замера не было — свободная часть НЕИЗВЕСТНА (не выдаём оценку за неё)"
-        );
+    fn ram_unknown_is_reported_honestly() {
+        let unknown = HardwareCapabilities::new(8, Some(16 * 1024), None);
+        let asm = assess_ram(&ps(1, 2, 2, 4), &unknown, FP32);
+        assert_eq!(asm.available_mb, None, "fallback не выдаётся за замер");
         assert!(
-            adm.short_line().contains("свободная часть неизвестна"),
-            "fallback явно помечен: {}",
-            adm.short_line()
+            !asm.fits_estimate,
+            "при неизвестной доступной оценить нельзя"
         );
+        assert_eq!(asm.free_at_measurement_mb, None, "замера не было");
+        assert_eq!(asm.required_mb, 2 * 1100 + RAM_RESERVE_MB);
+        let line = asm.short_line();
+        assert!(line.contains("неизвестна"), "{line}");
+        assert!(line.contains("потребность с запасом"), "{line}");
+        assert!(!line.contains("свободно на момент замера"), "{line}");
         assert!(
-            !adm.short_line().contains("свободно на момент замера"),
-            "никакого ложного числа свободной части: {}",
-            adm.short_line()
+            !line.contains("≈ 4.0 ГБ"),
+            "никакого выдуманного числа: {line}"
         );
-        assert!(adm.fits, "2×1100+1500=3700 ≤ 4096");
-        // невлезающая конфигурация отказывается и на fallback-оценке
-        let adm = ram_admission(&ps(1, 4, 4, 4), &half, FP32);
+        let adv = asm
+            .advisory()
+            .expect("неизвестная доступная — предупреждение");
+        assert_eq!(adv.level, RamAdvisoryLevel::Warning);
+        assert!(adv.message.contains("неизвестна"), "{}", adv.message);
         assert!(
-            !adm.fits,
-            "4×1100+1500=5900 > 4096 — отсутствие данных не отменяет лимит"
+            adv.message
+                .contains("синтез будет запущен с выбранными параметрами"),
+            "{}",
+            adv.message
         );
-        // 64-ГиБ машина под нагрузкой: половина (32 ГБ) НЕ считается
-        // доступной — потолок 4 ГБ сохраняется
-        let big = HardwareCapabilities::new(64, Some(64 * 1024), None);
-        assert_eq!(big.conservative_available_mb(), RAM_ASSUMED_AVAILABLE_MB);
-        // маленькая машина: половина меньше потолка — берётся половина
-        let small = HardwareCapabilities::new(4, Some(4 * 1024), None);
-        assert_eq!(small.conservative_available_mb(), 2 * 1024);
-        // неизвестно всё → константа 4096 МиБ
+        // неизвестно всё (объём и доступная) — то же честное «неизвестно»
         let nothing = HardwareCapabilities::new(8, None, None);
-        let adm = ram_admission(&ps(1, 2, 2, 4), &nothing, FP32);
-        assert!(!adm.measured);
-        assert_eq!(adm.available_mb, RAM_ASSUMED_AVAILABLE_MB);
-        assert!(adm.fits, "3700 ≤ 4096");
-        let adm = ram_admission(&ps(1, 4, 4, 4), &nothing, FP32);
-        assert!(!adm.fits, "5900 > 4096 — консервативный лимит действует");
+        let asm = assess_ram(&ps(1, 4, 4, 4), &nothing, FP32);
+        assert_eq!(asm.available_mb, None);
+        assert!(!asm.fits_estimate);
+        assert_eq!(asm.advisory().unwrap().level, RamAdvisoryLevel::Warning);
+    }
+
+    // ===== RAM ADVISORY HOTFIX (PR №3): оценка RAM — не условие запуска =====
+
+    /// Synthetic caps 8CPU/16GiB; оценка доступной 2381 / 2867 / 0 МиБ и
+    /// неизвестная; давление Normal/Warning/Critical/Unknown. Валидные
+    /// P1W1C1T2 и P2W1C2T2 (FP32 и INT8): `fits_estimate` — только
+    /// арифметика оценок, результат НИКОГДА не является запретом; вместо
+    /// отказа — предупреждение с явным «синтез будет запущен с выбранными
+    /// параметрами».
+    #[test]
+    fn ramh_assessment_is_advisory_never_a_gate() {
+        let total = Some(16 * 1024);
+        let pressures = [
+            MemoryPressure::Normal,
+            MemoryPressure::Warning,
+            MemoryPressure::Critical,
+            MemoryPressure::Unknown,
+        ];
+        for avail in [Some(2381u64), Some(2867), Some(0), None] {
+            for pressure in pressures {
+                let caps = HardwareCapabilities::new(8, total, avail).with_pressure(pressure);
+                for (cfg, precision) in [
+                    (ps(1, 1, 1, 2), FP32),
+                    (ps(2, 1, 2, 2), FP32),
+                    (ps(1, 1, 1, 2), INT8),
+                    (ps(2, 1, 2, 2), INT8),
+                ] {
+                    // структурные инварианты не зависят от RAM
+                    assert!(is_within_cpu_limits(&cfg, &caps));
+                    let asm = assess_ram(&cfg, &caps, precision);
+                    let per = ram_per_pocket_mb(precision);
+                    let pockets = cfg.planned_pockets() as u64;
+                    assert_eq!(asm.required_mb, pockets * per + RAM_RESERVE_MB);
+                    assert_eq!(
+                        asm.fits_estimate,
+                        avail.is_some_and(|a| a >= asm.required_mb),
+                        "available={avail:?} {pressure:?} {cfg:?} {precision:?}"
+                    );
+                    assert_eq!(asm.available_mb, avail, "оценка не подменяется");
+                    assert_eq!(asm.pressure, pressure);
+                    let adv = asm.advisory();
+                    let label = format!("available={avail:?} {pressure:?} {cfg:?} {precision:?}: ");
+                    match pressure {
+                        MemoryPressure::Critical => {
+                            let adv = adv.as_ref().expect("Critical — всегда предупреждение");
+                            assert_eq!(adv.level, RamAdvisoryLevel::Critical, "{label}");
+                            assert!(
+                                adv.message.contains("критическая нехватка"),
+                                "{label}{}",
+                                adv.message
+                            );
+                        }
+                        MemoryPressure::Warning => {
+                            // warning-давление — предупреждение даже при
+                            // вписывающейся оценке
+                            let adv = adv.as_ref().expect("warning — предупреждение");
+                            assert_eq!(adv.level, RamAdvisoryLevel::Warning, "{label}");
+                        }
+                        _ if asm.fits_estimate => {
+                            assert!(
+                                adv.is_none(),
+                                "{label}оценка вписывается — предупреждения нет: {:?}",
+                                adv.as_ref().map(|a| a.message.as_str())
+                            );
+                        }
+                        _ => {
+                            let adv = adv
+                                .as_ref()
+                                .expect("оценка не вписывается — предупреждение");
+                            assert_eq!(adv.level, RamAdvisoryLevel::Warning, "{label}");
+                        }
+                    }
+                    if let Some(adv) = adv.as_ref() {
+                        assert!(
+                            adv.message
+                                .contains("синтез будет запущен с выбранными параметрами"),
+                            "{label}{}",
+                            adv.message
+                        );
+                        for banned in [
+                            "Недостаточно",
+                            "недоступен",
+                            "не помещается",
+                            "запрещ",
+                            "отмен",
+                        ] {
+                            assert!(
+                                !adv.message.contains(banned),
+                                "{label}«{banned}» недопустимо: {}",
+                                adv.message
+                            );
+                        }
+                        if avail.is_some() {
+                            assert!(
+                                adv.message.contains(&format!(
+                                    "Оценка потребности с запасом: {}; оценка доступной: {};",
+                                    format_gb(asm.required_mb),
+                                    format_gb(avail.unwrap())
+                                )),
+                                "{label}{}",
+                                adv.message
+                            );
+                        } else {
+                            assert!(
+                                adv.message.contains(
+                                    "оценка доступной памяти неизвестна (системный API не ответил)"
+                                ),
+                                "{label}{}",
+                                adv.message
+                            );
+                        }
+                    }
+                    // free-часть — только диагностика и не выше оценки
+                    if let (Some(free), Some(a)) = (asm.free_at_measurement_mb, asm.available_mb) {
+                        assert!(free <= a);
+                    }
+                }
+            }
+        }
+        // Реальная жалоба v1.2 (скриншот): Fast FP32 Optimal, оценка
+        // доступной 2381 МиБ, потребность 2600 МиБ — предупреждение, не отказ.
+        let owner = caps(8, 16 * 1024, 2381);
+        let asm = assess_ram(&ps(1, 1, 1, 2), &owner, FP32);
+        assert_eq!(asm.required_mb, 2600);
+        assert!(!asm.fits_estimate);
+        let adv = asm.advisory().unwrap();
+        assert_eq!(adv.level, RamAdvisoryLevel::Warning);
+        assert_eq!(
+            adv.message,
+            "Оценка потребности с запасом: 2.5 ГБ; оценка доступной: 2.3 ГБ; возможна \
+             нехватка памяти — вероятны замедление и подкачка (swap), возможны сбои \
+             выделения памяти; синтез будет запущен с выбранными параметрами"
+        );
+        // free на момент замера показывается отдельно и называется замером
+        let mut measured = owner;
+        measured.free_at_measurement_mb = Some(400);
+        let line = assess_ram(&ps(1, 1, 1, 2), &measured, FP32).short_line();
+        assert!(
+            line.contains("свободно на момент замера 0.4 ГБ"),
+            "«{}»",
+            line
+        );
+        assert!(line.contains("RAM ≈ 2.3 ГБ (оценка доступной"), "{line}");
+        assert!(line.contains("потребность с запасом ≈ 2.5 ГБ"), "{line}");
+        assert!(
+            !line.contains("требуется"),
+            "оценка не называется требованием: {line}"
+        );
+    }
+
+    /// free_count на момент замера не выше оценки доступной (диагностика).
+    #[test]
+    fn ramh_free_at_measurement_is_clamped_to_estimate() {
+        let mut caps = HardwareCapabilities::new(8, Some(16 * 1024), Some(3000));
+        caps.free_at_measurement_mb = Some(5000);
+        assert_eq!(
+            assess_ram(&ps(1, 1, 1, 2), &caps, FP32).free_at_measurement_mb,
+            Some(3000)
+        );
+        // неизвестная доступная — свободная часть тоже неизвестна
+        let mut unknown = HardwareCapabilities::new(8, Some(16 * 1024), None);
+        unknown.free_at_measurement_mb = Some(100);
+        assert_eq!(
+            assess_ram(&ps(1, 1, 1, 2), &unknown, FP32).free_at_measurement_mb,
+            None
+        );
     }
 
     // ===== R2/R3/B1: чистая модель доступной RAM (инъекционные данные) =====
@@ -1459,9 +1687,11 @@ mod tests {
         assert_eq!(cap_available_mb(u64::MAX, Some(16_384)), 16_384);
     }
 
-    /// G6.9 v4: сравнение v3 и v4 на реальных снимках сессии. v4 при
-    /// Normal >= v3, при Warning совпадает; решения admission для штатных
-    /// FP32/INT8 конфигураций зафиксированы.
+    /// G6.9 v4: сравнение прежней (v3) и текущей (v4) формул ОЦЕНКИ на
+    /// реальных снимках сессии. v4 при Normal >= v3, при Warning совпадает.
+    /// Это проверка арифметики эвристики: на решение о запуске она больше
+    /// не влияет (RAM ADVISORY HOTFIX) — сравниваются числа с прежними
+    /// ориентирами потребности, без «допуск/отказ».
     #[test]
     fn v4_vs_v3_on_real_snapshots() {
         // (free_mb, inactive_mb, external_mb, pressure)
@@ -1469,7 +1699,7 @@ mod tests {
             (1495u64, 4239u64, 3399u64, MemoryPressure::Normal), // idle после reboot
             (1126, 4403, 3277, MemoryPressure::Normal),          // низкое окно
             (2652, 3369, 3277, MemoryPressure::Normal),          // высокое окно
-            (605, 3072, 1741, MemoryPressure::Warning),          // старое warning-окно
+            (605, 3072, 1741, MemoryPressure::Warning),          // warning-окно
         ];
         let fp32_p1w1 = 2600u64;
         let fp32_p1w2 = 3700u64;
@@ -1484,94 +1714,98 @@ mod tests {
             };
             assert!(v4 >= v3, "v4 не ниже v3 при {pressure:?}");
             if pressure == MemoryPressure::Normal {
-                // штатный FP32 (точность по умолчанию) на низком окне:
-                // v3 отказывает P1W2, v4 допускает
+                // низкое окно: v3 ниже потребности P1W2, v4 — выше
                 if free == 1126 {
                     assert!(v3 >= fp32_p1w1 && v3 < fp32_p1w2);
                     assert!(v4 >= fp32_p1w2);
                 }
-                // INT8 P1W2 допускается обеими на всех Normal-снимках
                 assert!(v4 >= int8_p1w2);
             } else {
-                assert!(v4 < fp32_p1w1, "warning: FP32 P1W1 не обещается");
+                assert!(v4 < fp32_p1w1, "warning-окно: оценка ниже 1 Pocket FP32");
                 assert!(v4 < int8_p1w1 || v4 < int8_p1w2);
             }
         }
-        // required-константы не менялись
+        // Ориентиры потребности не менялись
         assert_eq!(fp32_p1w1, 2600);
         assert_eq!(int8_p1w2, 2900);
     }
 
-    /// Сообщения: требуемый/доступный объём и рекомендация присутствуют.
+    /// Сообщения: обе величины названы ОЦЕНКАМИ, запуск явно не запрещён;
+    /// никаких «Недостаточно / не помещается / профиль недоступен».
     #[test]
-    fn ram_messages_are_informative() {
+    fn ram_messages_name_estimates_honestly() {
         let busy = caps(8, 16 * 1024, 4 * 1024);
         let cfg = ps(2, 2, 4, 2);
-        let adm = ram_admission(&cfg, &busy, FP32);
-        assert!(!adm.fits);
-        let msg = adm.refusal_message(&cfg, FP32);
-        assert!(msg.contains("Недостаточно оперативной памяти"), "{msg}");
-        assert!(msg.contains("ГБ"), "объёмы названы: {msg}");
+        let asm = assess_ram(&cfg, &busy, FP32);
+        let adv = asm
+            .advisory()
+            .expect("оценка не вписывается — предупреждение");
+        assert_eq!(adv.level, RamAdvisoryLevel::Warning);
         assert!(
-            msg.contains("4 загружаемых Pocket"),
-            "число Pocket названо: {msg}"
+            adv.message.contains("ГБ"),
+            "объёмы названы: {}",
+            adv.message
         );
-        assert!(msg.contains("P×W = 4"), "настроенное число названо: {msg}");
-        assert!(msg.contains("INT8"), "предложение INT8 есть: {msg}");
+        assert!(adv.message.contains("Оценка потребности с запасом"));
+        assert!(adv.message.contains("оценка доступной"));
         assert!(
-            adm.short_line().contains("оценка"),
-            "эвристика названа честно: {}",
-            adm.short_line()
+            adv.message
+                .contains("синтез будет запущен с выбранными параметрами"),
+            "{}",
+            adv.message
         );
+        for banned in [
+            "Недостаточно оперативной памяти",
+            "не помещается",
+            "недоступен",
+            "требуется",
+            "Уменьшите",
+        ] {
+            assert!(!adv.message.contains(banned), "«{banned}»: {}", adv.message);
+        }
+        let line = asm.short_line();
+        assert!(line.contains("оценка доступной"), "{line}");
         // Подставные caps (new) замера не делали: свободная часть НЕ
         // показывается числом — иначе GUI соврал бы про «свободно».
-        assert!(
-            adm.short_line().contains("свободная часть не измерялась"),
-            "нет ложного числа свободной части: {}",
-            adm.short_line()
-        );
-        assert!(
-            !adm.short_line().contains("свободно на момент замера"),
-            "{}",
-            adm.short_line()
-        );
-        assert!(
-            msg.contains("эвристика") && msg.contains("свободная часть не измерялась"),
-            "отказ не выдаёт оценку за гарантию: {msg}"
-        );
+        assert!(!line.contains("свободно на момент замера"), "{line}");
         // Реальный замер: free_count называется «на момент замера», не
         // «гарантированно свободно».
         let mut measured = HardwareCapabilities::new(8, Some(16 * 1024), Some(4 * 1024));
         measured.free_at_measurement_mb = Some(1024);
-        let adm = ram_admission(&cfg, &measured, FP32);
-        assert!(adm.short_line().contains("свободно на момент замера"));
-        assert!(adm
-            .refusal_message(&cfg, FP32)
-            .contains("не гарантия будущего выделения"));
-        assert!(!adm.short_line().contains("гарантированно свободно"));
-        // fallback-оценка явно помечена
-        let nothing = HardwareCapabilities::new(8, None, None);
-        let adm = ram_admission(&ps(1, 1, 1, 4), &nothing, FP32);
-        assert!(
-            adm.short_line().contains("консервативная"),
-            "{}",
-            adm.short_line()
+        let line = assess_ram(&cfg, &measured, FP32).short_line();
+        assert!(line.contains("свободно на момент замера 1.0 ГБ"), "{line}");
+        assert!(!line.contains("гарантированно"), "{line}");
+        // Вписывающаяся оценка при Normal — без предупреждения.
+        let ok = assess_ram(&ps(1, 2, 2, 2), &busy, FP32);
+        assert!(ok.fits_estimate && ok.advisory().is_none());
+        assert!(!ok.short_line().contains("нехватка"), "{}", ok.short_line());
+        // Давление warning — предупреждение даже при вписывающейся оценке.
+        let warn = assess_ram(
+            &ps(1, 2, 2, 2),
+            &busy.clone().with_pressure(MemoryPressure::Warning),
+            FP32,
         );
-    }
-
-    /// Разбор диагностического переопределения SHTORM_GUI_RAM_ASSUME_MB
-    /// (чистая функция; само окружение тесты этого модуля не меняют —
-    /// параллельные тесты не зависят от порядка). Сквозная проверка
-    /// «detect() чтит переопределение» — в тестах production-путей job.rs,
-    /// где значение задаётся только в безопасную сторону (с запасом RAM).
-    #[test]
-    fn parse_assumed_ram_mb_values() {
-        assert_eq!(parse_assumed_ram_mb("3000"), Some(3000));
-        assert_eq!(parse_assumed_ram_mb(" 65536\n"), Some(65536));
-        assert_eq!(parse_assumed_ram_mb("0"), None, "ноль — не оценка");
-        assert_eq!(parse_assumed_ram_mb("3*000"), None, "мусор игнорируется");
-        assert_eq!(parse_assumed_ram_mb("-1"), None);
-        assert_eq!(parse_assumed_ram_mb(""), None);
+        let adv = warn.advisory().expect("warning-давление");
+        assert!(adv.message.contains("warning"), "{}", adv.message);
+        assert!(adv.message.contains("нехватка памяти"));
+        // Critical — заметное предупреждение независимо от оценки.
+        let crit = assess_ram(
+            &ps(1, 2, 2, 2),
+            &busy.clone().with_pressure(MemoryPressure::Critical),
+            FP32,
+        );
+        assert_eq!(crit.advisory_level(), RamAdvisoryLevel::Critical);
+        let adv = crit.advisory().unwrap();
+        assert!(adv.message.contains("Внимание"), "{}", adv.message);
+        assert!(adv.message.contains("критическая нехватка"));
+        // Неизвестное давление (API не ответил): решает только оценка.
+        let unknown = assess_ram(
+            &ps(1, 2, 2, 2),
+            &busy.with_pressure(MemoryPressure::Unknown),
+            FP32,
+        );
+        assert!(unknown.fits_estimate && unknown.advisory().is_none());
+        assert_eq!(MemoryPressure::Unknown.label(), "неизвестно");
     }
 
     /// Реальное железо: платформенные функции измерения согласованы
@@ -1582,7 +1816,7 @@ mod tests {
     fn platform_memory_measurement_is_sane() {
         assert!(logical_cpus() >= 1, "N от ОС");
         let total = total_ram_mb().expect("hw.memsize доступен на macOS");
-        let (avail, free_at_measurement) = measure_memory_mb();
+        let (avail, free_at_measurement, pressure) = measure_memory_mb();
         let avail = avail.expect("host_statistics64 доступен");
         let free_at_measurement = free_at_measurement.expect("free_count доступен");
         assert!(avail <= total, "доступная ≤ установленной");
@@ -1590,6 +1824,7 @@ mod tests {
             free_at_measurement <= avail,
             "free на момент замера ≤ оценки"
         );
+        assert_ne!(pressure, MemoryPressure::Unknown, "давление читается");
         // Счётчики снимка согласованы; давление и swap читаются.
         let s = memory_snapshot().expect("снимок памяти");
         assert!(
@@ -1610,35 +1845,61 @@ mod tests {
         assert!(est <= total, "оценка ≤ установленной RAM");
         let free_mb = s.free_pages.saturating_mul(s.page_size) / (1024 * 1024);
         assert!(est >= free_mb, "оценка не ниже free этого снимка");
+        // Production-путь в режиме реальных измерений (thread-local guard):
+        // поля caps приходят из реальных API, без подмен. Значения ДВУХ
+        // разных замеров не сравниваем (память меняется между вызовами) —
+        // только наличие и согласованность полей одного снимка.
+        let _real = with_real_measurement();
+        let caps = HardwareCapabilities::detect_fresh();
+        assert_eq!(caps.logical_cpus, logical_cpus());
+        assert_eq!(caps.total_ram_mb, Some(total));
+        let a = caps.available_ram_mb.expect("реальный замер доступной");
+        assert!(a <= total);
+        assert!(caps.free_at_measurement_mb.is_some_and(|f| f <= a));
+        assert_ne!(caps.pressure, MemoryPressure::Unknown);
+        // Непосредственно следующий detect() берёт тот же снимок из кэша TTL.
+        assert_eq!(HardwareCapabilities::detect(), caps);
     }
 
-    /// detect() в тестовых сборках крейта: детерминированные
-    /// характеристики (N=8, RAM 16 ГиБ) — production-тесты не зависят
-    /// от машины; переопределение SHTORM_GUI_RAM_ASSUME_MB приоритетнее.
+    /// detect() в тестовых сборках крейта: детерминированные характеристики
+    /// (N=8, RAM 16 ГиБ, давление Normal) — production-тесты не зависят от
+    /// машины; внешних подмен оценки в production больше нет.
     #[test]
     fn detect_test_default_is_deterministic() {
         let caps = HardwareCapabilities::detect();
         assert_eq!(caps.logical_cpus, TEST_DEFAULT_LOGICAL_CPUS);
         assert_eq!(caps.available_ram_mb, Some(TEST_DEFAULT_RAM_MB));
         assert_eq!(caps.total_ram_mb, Some(TEST_DEFAULT_RAM_MB));
+        assert_eq!(caps.pressure, MemoryPressure::Normal);
+        assert_eq!(caps.free_at_measurement_mb, None);
     }
 
-    /// Сводная валидация: все поля согласованы.
+    /// Сводная валидация: все поля согласованы; оценка RAM не влияет на
+    /// `cpu_ok` (жёсткие инварианты) и не является запретом.
     #[test]
     fn validate_aggregates() {
-        let caps = caps(8, 16 * 1024, 4 * 1024);
-        let v = validate(&ps(1, 2, 2, 4), &caps, FP32);
+        let machine = caps(8, 16 * 1024, 4 * 1024);
+        let v = validate(&ps(1, 2, 2, 4), &machine, FP32);
         assert!(v.cpu_ok);
         assert_eq!(v.cpu_budget, 8);
         assert!(!v.budget_exceeds_cores);
         assert_eq!(v.planned_pockets, 2);
-        assert!(v.ram.fits);
-        // C×T=16 > N=8 и RAM впритык: предупреждение бюджета + отказ RAM
-        let v = validate(&ps(1, 2, 2, 8), &caps, INT8);
+        assert!(v.ram.fits_estimate);
+        assert!(v.ram.advisory().is_none());
+        // C×T=16 > N=8 и оценка INT8 вписывается: предупреждение бюджета,
+        // предупреждения RAM нет
+        let v = validate(&ps(1, 2, 2, 8), &machine, INT8);
         assert!(v.budget_exceeds_cores);
-        assert!(v.ram.fits, "INT8 на 4 Pocket при 4 ГБ проходит");
-        let v = validate(&ps(2, 4, 8, 2), &caps, FP32);
-        assert!(!v.ram.fits, "8×1100+1500 > 4096");
+        assert!(v.ram.fits_estimate, "INT8 на 2 Pocket при 4 ГБ вписывается");
+        // 8 Pocket FP32 выше оценки 4 ГБ: предупреждение RAM, но cpu_ok
+        let v = validate(&ps(2, 4, 8, 2), &machine, FP32);
+        assert!(!v.ram.fits_estimate);
         assert_eq!(v.planned_pockets, 8);
+        assert!(v.cpu_ok, "RAM-оценка не трогает структурные инварианты");
+        assert_eq!(v.ram.advisory_level(), RamAdvisoryLevel::Warning);
+        // Низкая оценка не делает валидную конфигурацию невалидной
+        let low = validate(&ps(2, 1, 2, 2), &caps(8, 16 * 1024, 2381), FP32);
+        assert!(low.cpu_ok);
+        assert_eq!(low.ram.advisory_level(), RamAdvisoryLevel::Warning);
     }
 }
