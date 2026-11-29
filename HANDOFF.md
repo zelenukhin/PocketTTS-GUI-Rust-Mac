@@ -28,8 +28,18 @@ B1 (модель v3, swap не кредитуется) реальные parity/R
 ГиБ при требуемых 2.1–5.8); матрица M1 — все отказы. Подробности —
 `docs/G68_FIX_REPORT.md`. CLI smoke — SHA `49a8ad38…`
 (эталон, семантика синтеза не менялась). Все findings review закрыты,
-кроме R7 (DEFER до G6.10). B-final (free-at-measurement, bounded shutdown)
-выполнен; checkpoint B принят условно. **G6.9 — READY (checkpoint C):** согласованная калибровка **RAM v4**
+R7 закрыт в G6.10. B-final (free-at-measurement, bounded shutdown)
+выполнен; checkpoint B принят условно. **G6.10 — PROFILES READY
+(checkpoint D):** единая `ParallelSettings::select_preset(profile, model,
+caps)`; профиль — намерение, legacy JSON без `profile` мигрирует, ручная
+правка → Custom, смена модели пересчитывает цель. Matched N=8 (69 valid /
+27 SKIP): Fast FP32 Optimal T2 (2P throughput = T4, TTFC 5.94 против
+8.07 c), Fast INT8 Optimal T3 (1P +13.5%), Fast INT8 Productive
+P1W4C4T2 (+12.3% к 2P/T3, 3/3 блока), Fast FP32 Productive=Optimal
+(3P/4P SKIP), Slow FP32 W1/T4, Slow INT8 W2/T4; Productive Slow=Optimal.
+Отчёт — `docs/G610_PROFILES.md`, matched TSV — `docs/G610_MATCHED.tsv`;
+N=10/15/18/32/64 — формулы-экстраполяция, не замеры M5.
+**G6.9 — READY (checkpoint C):** согласованная калибровка **RAM v4**
 (Normal free+U, Warning U/4, Critical/Unknown free, cap total) закрыла
 usability blocker; на чистом стенде (pressure=1, swap=0) оценка 4.0–5.8
 ГиБ, default P1W2 допускается. Реальные измерения: 1P T-sweep Fast
@@ -270,6 +280,23 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     P2W2C2; denoise-модель отсутствует; FFmpeg MP3 измерен.
     Профили: Optimal P1W2C2T4 подтверждён, Productive-кандидат INT8
     P1W4C4T2; политика пресетов — G6.10 (R7).
+
+15. **G6.10 Profiles (2026-11-29) — READY, checkpoint D.**
+    Единая `select_preset(profile, model, caps)`; профиль — намерение,
+    legacy JSON без `profile` мигрирует, ручная правка → Custom, смена
+    модели пересчитывает цель. Matched N=8 (длинные серии 69/27,
+    +short/memory = 76/31): Fast FP32 Optimal T2, Fast INT8 Optimal T3,
+    Fast INT8 Productive P1W4C4T2 (+12.3%, 3/3 блока), Fast FP32
+    Productive=Optimal (3P/4P SKIP), Slow FP32 W1/T4, Slow INT8 W2/T4,
+    Productive Slow=Optimal. N=10/15/18/32/64 — экстраполяция.
+    Отчёт `docs/G610_PROFILES.md`, matched TSV `docs/G610_MATCHED.tsv`.
+    `cargo test --workspace` 363/0/22 debug+release, fmt/clippy чисты;
+    попутно исправлен race chunkpipe (WorkerError прошлого файла ложно
+    валил следующий; busy=(pos,index), терминальный воркер снимается
+    сразу) — 8/8 release + 3/3 debug после фикса; parity P1 INT8/FP32
+    SHA совпали с G6.9; CLI smoke `49a8ad38…`.
+    G6.10 завершён; PR не слит, master не менялся, DMG/релиз не
+    публиковались.
 
 ## Исследование CoreML/MLX (B1–B5) — завершено 2026-11-15
 

@@ -1015,6 +1015,7 @@ impl ShtormApp {
     /// и все секции настроек. Ширину задаёт вызывающий (форма центрируется,
     /// на узком окне колонки автоматически становятся одной).
     fn form_ui(&mut self, ui: &mut egui::Ui) {
+        let model_before = self.settings.model;
         let s = &mut self.settings;
 
         ui.horizontal_wrapped(|ui| {
@@ -1158,6 +1159,17 @@ impl ShtormApp {
             }
         });
         header_clicked(&resp, &mut s.model_open);
+        // G6.10: смена модели/точности применяет ЦЕЛЬ активного авто-профиля
+        // (без RAM-урезания: RAM проверит запуск). Ручные настройки (Custom)
+        // не трогаются; пересчёт не выполняется каждый кадр — только при
+        // фактической смене. Блок сознательно ВНЕ свёртки «Паузы и воркеры»:
+        // смена модели должна применяться и при свёрнутой секции.
+        if s.model != model_before
+            && s.parallel_cpu.profile != crate::settings::ParallelProfile::Custom
+        {
+            let caps = crate::hwlimits::HardwareCapabilities::detect();
+            s.apply_model_change_profile(model_before, &caps);
+        }
         ui.add_space(8.0);
 
         // ---- Параметры генерации ----
@@ -1791,9 +1803,17 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
                 .button("Производительный")
                 .on_hover_text("Приоритет общей скорости пакетной обработки (больше ресурсов)");
             if optimal.clicked() {
-                cfg = ParallelSettings::preset_optimal_for(&caps, precision);
+                if let Some(sel) =
+                    ParallelSettings::select_preset(ParallelProfile::Optimal, s.model, &caps)
+                {
+                    cfg = sel.settings;
+                }
             } else if productive.clicked() {
-                cfg = ParallelSettings::preset_productive_for(&caps, precision);
+                if let Some(sel) =
+                    ParallelSettings::select_preset(ParallelProfile::Productive, s.model, &caps)
+                {
+                    cfg = sel.settings;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 secondary_label(ui, format!("Режим: {}", cfg.profile.label()));
@@ -1899,6 +1919,17 @@ fn parallel_processing_block(ui: &mut egui::Ui, s: &mut GuiSettings) {
             cfg.max_concurrent_chunks = files;
             cfg.ort_threads = threads_t;
             edited(&mut cfg);
+        }
+        // G6.10: цель/эффективно + причины RAM/CPU для активного авто-профиля
+        // (после ручной правки профиль уже Custom — диагностика не нужна).
+        // Это диагностика, а не скрытый пересчёт: сохранённые P/W/C/T не
+        // меняются, пока пользователь не нажмёт профиль.
+        if let Some(sel) = ParallelSettings::select_preset(cfg.profile, s.model, &caps) {
+            let mut line = sel.diagnostics_line();
+            if sel.settings != cfg {
+                line.push_str(" · текущие параметры отличаются — нажмите профиль");
+            }
+            hint(ui, line);
         }
         // сводная валидация той же логикой, что и при запуске (G6.8):
         // конфигурация, бюджет и оценка RAM по ПЛАНИРУЕМЫМ к загрузке
