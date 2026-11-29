@@ -1,8 +1,11 @@
 # RAM ADVISORY HOTFIX (PR №3) — отчёт
 
-**Статус: READY (к внешней приёмке), 2026-11-29.** Ветка
-`fix/ram-advisory-profiles`, PR №3. PR НЕ слит, тег/DMG/релиз не создавались;
-предложение по выпуску — §10.
+**Статус: принят и слит в master (`2762b5f`), 2026-11-29.** Ветка
+`fix/ram-advisory-profiles`, PR №3; внешняя приёмка —
+[pull/3#issuecomment-7257468481](https://github.com/zelenukhin/PocketTTS-GUI-Rust-Mac/pull/3#issuecomment-7257468481).
+Выпуск **v1.2.1** готовится в PR №4 (§10); компактные обезличенные данные
+приёмки сохранены в Git: `docs/RAMH_ACCEPTANCE.tsv` (26 сценариев) и
+`docs/RAMH_FAST_FP32_MATCHED.tsv` (18 строк matched).
 
 Стенд: MacBook Air M1 (`MacBookAir10,1`), 8 логических ядер, 16 ГиБ,
 macOS 13.7.8 (22H730), ONNX Runtime 1.23.2 arm64, CPU, Rust stable.
@@ -153,7 +156,8 @@ GREEN после правок — synthetic caps 8 CPU/16 ГиБ:
 `real_ramh_acceptance` (`cargo test --release --lib … -- --ignored`);
 production `execute_job`/`execute_batch`; реальные detect/detect_fresh;
 **без `SHTORM_GUI_RAM_ASSUME_MB` (удалён) и без инъекции caps**.
-Прогон 2026-11-29 17:26–17:29, TSV — `out/ram_hotfix/real/acceptance.tsv`,
+Прогон 2026-11-29 17:26–17:29, TSV — `docs/RAMH_ACCEPTANCE.tsv`
+(копия `out/ram_hotfix/real/acceptance.tsv`, 26 сценариев),
 лог — `out/ram_hotfix/real/acceptance_run.log`.
 
 **Стенд на старте:** N=8, RAM 16384 МиБ, pressure **2 (warning)**,
@@ -250,7 +254,8 @@ critical/unknown или занятый swap ≥ 2 ГиБ; статус `SKIP_PRE
 ### 6.2 Matched, long corpus 124 чанка, 3 перемешанных блока
 
 17:39–18:14, давление ОС 1↔2, swap сторонних приложений 1135–1374 МиБ,
-**18/18 валидны, 0 SKIP**. TSV — `out/ram_hotfix/fast_fp32_matched.tsv`,
+**18/18 валидны, 0 SKIP**. TSV — `docs/RAMH_FAST_FP32_MATCHED.tsv`
+(копия `out/ram_hotfix/fast_fp32_matched.tsv`, 18 строк),
 сводка — `tools/ramh_matched_summary.py`
 (`out/ram_hotfix/fast_fp32_summary.csv`, `out/ram_hotfix/matched_summary.txt`).
 
@@ -284,6 +289,14 @@ critical/unknown или занятый swap ≥ 2 ГиБ; статус `SKIP_PRE
 (2 Pocket в двух процессах) оказалась на 12–28% медленнее in-process
 P1W2C2T2 с тем же числом Pocket — запускать её «для скорости» смысла нет;
 она просто больше не блокируется.
+
+**Что именно сопоставлялось:** 3-Pocket конфигурации (P1W3C3T2) — только
+short screening (§6.1, короткий корпус, где велик вклад старта), 4-Pocket
+(P1W4C4T*, P2W2C4T*) — long matched (§6.2). Физический footprint из
+G6.9 (≈0.37–0.43 ГиБ/Pocket) — **не универсальная константа**: он зависит
+от модели/точности/топологии и состояния ОС; здесь RSS 3-Pocket ≈2355 МиБ,
+4-Pocket ≈3150–3818 МиБ, footprint-инкремент 3-Pocket ≈2357 МиБ,
+4-Pocket ≈3245–4072 МиБ. Числа не переносятся на другие машины.
 
 Ограничения: один стенд M1/16 ГиБ, обычная (не лабораторная) нагрузка,
 вариативность RTF между прогонами 10–30%; числа не переносятся на M5 и
@@ -364,15 +377,17 @@ P1W2 не подменяются. Особенность egui: закреплё�
 - Поведение при реальном исчерпании памяти (swap/OOM) не форсировалось и не
   проверялось искусственно — не создавалось давления специально.
 
-## 10. Предложение v1.2.1 (к внешней приёмке)
+## 10. Выпуск v1.2.1 (PR №4)
 
-Выпустить **v1.2.1** из этого PR после приёмки: APP_VERSION → 1.2.1,
-bundle `CFBundleShortVersionString`/`CFBundleVersion` → 1.2.1, новый DMG и
-тег — по обычному релизному порядку (в рамках этого PR НЕ выполнялись;
-опубликованный v1.2 не изменялся). Состав: §2 (advisory-политика, профили,
-GUI) + §6 (измеренное подтверждение Optimal). Пользовательские заметки к
-выпуску: RAM больше не блокирует запуск; предупреждение с оценками;
-клик по профилю применяет цель; старые урезанные конфиги — подсказка.
+Выполняется в PR №4 (`release/v1.2.1-preparation`): APP_VERSION → 1.2.1,
+bundle `CFBundleShortVersionString`/`CFBundleVersion` → 1.2.1,
+`LSMinimumSystemVersion` → 13.4 (minos ONNX Runtime 1.23.2), новый DMG и
+тег — по обычному релизному порядку. Состав: §2 (advisory-политика,
+профили, GUI) + §6 (измеренное подтверждение Optimal). Пользовательские
+заметки к выпуску: RAM больше не блокирует запуск; предупреждение с
+оценками; клик по профилю применяет цель; старые урезанные конфиги —
+подсказка. После успешной публикации v1.2.1 GitHub Release v1.2 удаляется
+по распоряжению владельца; исторический Git-тег `v1.2` сохраняется.
 
 ## 11. Воспроизведение
 
