@@ -98,7 +98,10 @@ struct WState {
     ready: bool,
     alive: bool,
     /// Индекс чанка текущего файла в работе у этого воркера.
-    busy: Option<u64>,
+    /// (pos файла, индекс чанка): ошибка/остановка воркера относится только
+    /// к тому файлу, чей чанк был реально назначен (R26-подобная защита от
+    /// ложного Failed следующего файла).
+    busy: Option<(usize, u64)>,
 }
 
 struct ChildProc {
@@ -771,7 +774,8 @@ fn run_one_file(
     // и сумма вставленных пауз — журнал/отчёт не должны показывать нули.
     let mut max_buffered_bytes = 0usize;
     let mut pause_samples = 0u64;
-    let mut workers_local_busy: Vec<Option<u64>> = workers.iter().map(|w| w.busy).collect();
+    let mut workers_local_busy: Vec<Option<(usize, u64)>> =
+        workers.iter().map(|w| w.busy).collect();
 
     loop {
         let cancelled = d.cancel.load(Ordering::SeqCst);
@@ -812,8 +816,8 @@ fn run_one_file(
                 .map(|p| p.send(&cmd));
             match send_res {
                 Some(Ok(())) => {
-                    workers_local_busy[wi] = Some(task.index);
-                    workers[wi].busy = Some(task.index);
+                    workers_local_busy[wi] = Some((job.pos, task.index));
+                    workers[wi].busy = Some((job.pos, task.index));
                     assigned_at.insert(task.index, (Instant::now(), w_wid));
                     last_seen[w_ci] = Instant::now();
                     next_assign += 1;
@@ -966,6 +970,16 @@ fn run_one_file(
                         if error == "отменено" {
                             continue;
                         }
+                        // Ошибка движка терминальна для воркера (hybrid.rs
+                        // после неё выходит из цикла). Сразу снимаем ready/
+                        // alive, иначе диспетчер успевает выдать ему чанк
+                        // СЛЕДУЮЩЕГО файла, и поздний WorkerError ложно
+                        // помечает этот файл Failed.
+                        if let Some(wi) = workers.iter().position(|w| w.ci == ci && w.wid == worker)
+                        {
+                            workers[wi].alive = false;
+                            workers[wi].ready = false;
+                        }
                         if file_err.is_none() {
                             file_err = Some(format!("чанк {}: {error}", index + 1));
                         }
@@ -974,9 +988,11 @@ fn run_one_file(
                         (d.emit)(JobEvent::Log(format!(
                             "ВНИМАНИЕ: процесс {ci}, воркер {worker}: {error}"
                         )));
-                        let had_busy = workers
-                            .iter()
-                            .any(|w| w.ci == ci && w.wid == worker && w.busy.is_some());
+                        let had_busy = workers.iter().any(|w| {
+                            w.ci == ci
+                                && w.wid == worker
+                                && w.busy.is_some_and(|(pos, _)| pos == job.pos)
+                        });
                         for (wi, w) in workers.iter_mut().enumerate() {
                             if w.ci == ci && w.wid == worker {
                                 w.alive = false;
@@ -1012,7 +1028,8 @@ fn run_one_file(
                         let mut had_busy = false;
                         if let Some(wi) = workers.iter().position(|w| w.ci == ci && w.wid == worker)
                         {
-                            had_busy = workers_local_busy[wi].is_some();
+                            had_busy =
+                                workers_local_busy[wi].is_some_and(|(pos, _)| pos == job.pos);
                             workers_local_busy[wi] = None;
                             workers[wi].alive = false;
                             workers[wi].ready = false;
@@ -1028,7 +1045,9 @@ fn run_one_file(
                         // вот здесь мертвы все его воркеры.
                         mark_child_dead(ci, workers, child_alive);
                         for (wi, w) in workers.iter().enumerate() {
-                            if w.ci == ci && workers_local_busy[wi].is_some() {
+                            if w.ci == ci
+                                && workers_local_busy[wi].is_some_and(|(pos, _)| pos == job.pos)
+                            {
                                 workers_local_busy[wi] = None;
                                 if file_err.is_none() {
                                     file_err =
