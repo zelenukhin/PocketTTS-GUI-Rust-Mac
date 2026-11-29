@@ -48,7 +48,9 @@ PocketTTS-GUI-Rust.app/
         onnxruntime/{LICENSE, ThirdPartyNotices.txt}   # MIT
 ```
 
-Идентификатор: `com.zelenukhin.pockettts-gui-rust`, версия 1.0.0.
+Идентификатор: `com.zelenukhin.pockettts-gui-rust`, версия 1.2.0
+(`CFBundleShortVersionString` = `CFBundleVersion`; см.
+`tools/build-app-bundle.sh`).
 BundleInfo не дублирует модели: одно хранилище `Resources/models` на все
 варианты (Fast/Slow × FP32/INT8 делят каталоги; INT8-графы лежат рядом с
 FP32, как в репозитории).

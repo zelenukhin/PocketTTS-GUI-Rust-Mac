@@ -33,7 +33,7 @@ DIST="$REPO/dist"
 APP_NAME="PocketTTS-GUI-Rust"
 APP="$DIST/$APP_NAME.app"
 BUNDLE_ID="com.zelenukhin.pockettts-gui-rust"
-VERSION="1.1.0"
+VERSION="1.2.0"
 MIN_MACOS="13.0"
 
 BIN="$REPO/target/release/$APP_NAME"
@@ -111,7 +111,7 @@ cat > "$APPSTAGE/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$VERSION</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>

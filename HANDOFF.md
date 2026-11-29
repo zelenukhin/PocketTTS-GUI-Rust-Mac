@@ -10,8 +10,8 @@
 опциональный эксперимент через env.
 
 **Где.** `/Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac`, ветка `master`,
-HEAD `8b7d6dd` + незакоммиченные изменения этапа **G6.8 «динамические
-аппаратные ограничения P/W/C/T»** (коммиты — в конце этапа; см. ниже).
+HEAD `5cf1a79` (Merge G6.8–G6.10, PR #1 принят). Этап **Release v1.2** —
+в ветке PR №2 `release/v1.2-preparation` (см. этап 16 ниже).
 Untracked-артефакты (в Git не добавлять): `.zcode/`, `logs/`,
 `out/parallel_bench/`, `out/repeat_*_log.txt`, `out/smoke_g68_*.wav`,
 `research/apple_acceleration/logs/`, `dist/`, `deps/ffmpeg-prebuilt|ffmpeg-build|AppIcon.*`.
@@ -99,7 +99,7 @@ fast/slow, WAV/MP3/Opus, P>1 с реальными дочерними, отме�
 ```bash
 cd /Volumes/T7/Zcode/PocketTTS-GUI-Rust-Mac
 git log --oneline -3 && git status --short
-cargo test --workspace          # ожидается «358 passed; 0 failed; 21 ignored»
+cargo test --workspace          # ожидается «370 passed; 0 failed; 22 ignored»
                                 # (суммарно по всем целям)
 printf 'Съешь же ещё этих мягких французских булок, да выпей чаю. Синтез речи работает.' > /tmp/pockettts_smoke.txt
 export ORT_DYLIB_PATH="$PWD/deps/onnxruntime/lib/libonnxruntime.dylib"
@@ -306,6 +306,27 @@ env -i HOME="$HOME" dist/PocketTTS-GUI-Rust.app/Contents/MacOS/PocketTTS-GUI-Rus
     SHA совпали с G6.9; CLI smoke `49a8ad38…`.
     G6.10 завершён; PR не слит, master не менялся, DMG/релиз не
     публиковались.
+
+16. **Release v1.2 (2026-11-29) — в работе (PR №2).** ТЗ —
+    `docs/tasks/RELEASE_V1_2.md` в PR №2. Состав: версия bundle 1.2.0
+    (`tools/build-app-bundle.sh`; `CFBundleShortVersionString` =
+    `CFBundleVersion`), честная документация денойза DPDFNet (модели
+    `denoise.onnx` в поставке НЕТ: при включённой опции — явная сводка
+    «модель отсутствует», аудио без очистки; README/бандл-доки
+    актуализированы), счётчик тестов 370 в README. Порядок по ТЗ: проверки
+    (fmt/clippy/tests debug+release) → smoke упаковки (.app+DMG) → merge
+    PR №2 в master → финальная сборка ТОЧНО из master HEAD → полная
+    приёмка финального DMG (hdiutil/codesign/plutil/Mach-O; portable-check
+    + selftest Fast/Slow × FP32/INT8 × WAV/MP3/Opus, P>1 (2 Pocket) с
+    P1↔P>1 parity, отмена+повтор, GUI first-run/сохранение/профили в
+    изолированном HOME, отсутствие записей в .app) → annotated тег v1.2 →
+    draft GitHub Release «PocketTTS-GUI-Rust 1.2 (macOS, Apple Silicon)» →
+    публикация stable. Итоговые факты (SHA master/тега, размер и SHA256
+    DMG, URL релиза) — в комментарии PR №2 (RELEASE v1.2
+    PUBLISHED/BLOCKED) и release notes на GitHub; HANDOFF после тега не
+    переписывается (указание владельца: отчёт — в комментарий PR, без
+    нового коммита после тега). Предыдущий релиз v1.1 сохраняется;
+    тег/релиз v1.2 перед началом проверены на отсутствие.
 
 ## Исследование CoreML/MLX (B1–B5) — завершено 2026-11-15
 
